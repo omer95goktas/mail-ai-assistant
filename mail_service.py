@@ -301,52 +301,119 @@ def _signature_html(closing: str = "Saygılarımla,") -> str:
     )
 
 
-def format_signature_html(text: str) -> tuple[str, str]:
+def _custom_signature_html(closing: str = "Saygılarımla,") -> str:
+    """
+    Elle yazılan özel yanıtlar için imza:
+    Saygılarımla / <Sahip Adı> / (Bu mesaj <Sahip Adı> tarafından doğrudan yazılmıştır.) / <site>
+    Gemini veya asistan adı KESİNLİKLE yer almaz.
+    """
+    url = config.SIGNATURE_URL
+    link = ""
+    if url:
+        host = config.site_host()
+        link = (f'<br><a href="{html.escape(url)}" style="color: #1a73e8; text-decoration: underline;" '
+                f'target="_blank" rel="noopener">{html.escape(host)}</a>')
+    note = getattr(config, "CUSTOM_REPLY_NOTE", f"Bu mesaj {config.OWNER_FULL_NAME} tarafından doğrudan yazılmıştır.")
+    note_line = f'<br><span style="color: #5f6368; font-size: 13px;"><em>{html.escape(note)}</em></span>' if note else ""
+    return (
+        f'<p style="margin-top: 20px; margin-bottom: 0; line-height: 1.6;">'
+        f'{html.escape(closing)}<br>'
+        f'<strong>{html.escape(config.OWNER_FULL_NAME)}</strong>'
+        f'{note_line}'
+        f'{link}'
+        f'</p>'
+    )
+
+
+def format_signature_html(text: str, is_custom: bool = False) -> tuple[str, str]:
     """
     Metnin sonundaki imzayı ayırır; (gövde_metni, imza_html) döndürür.
-    İmza her zaman ayarlardaki biçimle yeniden oluşturulur:
-    Saygılarımla / <asistan adı> / Onaylayan: <sahip> / <isteğe bağlı web adresi>
+    is_custom=True ise Gemini/asistan imzası yerine doğrudan sahibin özel imzası kullanılır.
     """
     lines = text.strip().splitlines()
-    markers = [m for m in (
-        config.OWNER_FULL_NAME.lower(),
-        config.ASSISTANT_SIGNATURE_NAME.lower(),
-        "onaylayan",
-        "gemini",
-    ) if m]
+    owner_clean = config.OWNER_FULL_NAME.replace("İ", "i").replace("I", "ı").lower()
+    if is_custom:
+        markers = [m for m in (
+            owner_clean,
+            "tarafından doğrudan",
+            "tarafından yazılmıştır",
+            "bizzat yazılmıştır",
+        ) if m]
+    else:
+        asst_clean = config.ASSISTANT_SIGNATURE_NAME.replace("İ", "i").replace("I", "ı").lower()
+        markers = [m for m in (
+            owner_clean,
+            asst_clean,
+            "onaylayan",
+            "gemini",
+        ) if m]
+
     idx_sig = -1
     for i in range(len(lines) - 1, max(-1, len(lines) - 8), -1):
-        line_clean = lines[i].strip().lower()
+        line_clean = lines[i].strip().replace("İ", "i").replace("I", "ı").lower()
         if any(m in line_clean for m in markers):
             idx_sig = i
             break
 
     if idx_sig == -1:
-        return text.strip(), _signature_html()
+        sig_fn = _custom_signature_html if is_custom else _signature_html
+        return text.strip(), sig_fn()
 
-    # İmzanın ilk satırını bul (asistan adı / onaylayan / sahip satırlarından en üstteki)
+    # İmzanın ilk satırını bul
     start = idx_sig
-    while start - 1 >= 0 and any(m in lines[start - 1].strip().lower() for m in markers):
-        start -= 1
+    while start - 1 >= 0:
+        prev_clean = lines[start - 1].strip().replace("İ", "i").replace("I", "ı").lower()
+        if any(m in prev_clean for m in markers):
+            start -= 1
+        else:
+            break
 
     closing = "Saygılarımla,"
     body_lines = lines[:start]
     for j in range(start - 1, max(-1, start - 4), -1):
         prec = lines[j].strip()
-        if any(prec.lower().startswith(w) for w in ["saygı", "iyi ", "teşekkür", "kolay", "sevgi"]):
+        prec_clean = prec.replace("İ", "i").replace("I", "ı").lower()
+        if any(prec_clean.startswith(w) for w in ["saygı", "iyi", "teşekkür", "kolay", "sevgi"]):
             closing = prec
             body_lines = lines[:j]
             break
-    return "\n".join(body_lines).strip(), _signature_html(closing)
 
-def convert_text_to_clean_html(text: str) -> str:
+    sig_fn = _custom_signature_html if is_custom else _signature_html
+    return "\n".join(body_lines).strip(), sig_fn(closing)
+
+
+def format_custom_reply_plain(text: str) -> str:
+    """
+    Düz metin (text/plain) olarak gidecek elle yazılmış yanıtı temiz imza ile tamamlar.
+    """
+    body_text, _ = format_signature_html(text, is_custom=True)
+    note = getattr(config, "CUSTOM_REPLY_NOTE", f"Bu mesaj {config.OWNER_FULL_NAME} tarafından doğrudan yazılmıştır.")
+    
+    # Kapanış ifadesi tespiti
+    lines = text.strip().splitlines()
+    closing = "Saygılarımla,"
+    for line in lines[-4:]:
+        line_c = line.strip().replace("İ", "i").replace("I", "ı").lower()
+        if any(line_c.startswith(w) for w in ["saygı", "iyi", "teşekkür", "kolay", "sevgi"]):
+            closing = line.strip()
+            break
+
+    out_lines = [body_text.strip(), "", closing, config.OWNER_FULL_NAME]
+    if note:
+        out_lines.append(f"({note})")
+    if config.SIGNATURE_URL:
+        out_lines.append(config.SIGNATURE_URL)
+    return "\n".join(out_lines).strip()
+
+
+def convert_text_to_clean_html(text: str, is_custom: bool = False) -> str:
     """
     Converts plain text reply into clean, spam-optimized HTML where no raw URLs appear naked.
     URLs are converted into semantic anchor text (e.g. Uygulama Vitrini, Google Play Mağazası),
     and signature matches:
-    the configured assistant signature.
+    the configured assistant signature (or personal signature for custom replies).
     """
-    body_text, sig_html = format_signature_html(text)
+    body_text, sig_html = format_signature_html(text, is_custom=is_custom)
     body_escaped = html.escape(body_text)
 
     # 1. Replace known label + URL patterns (e.g. "Google Play: https://...")
@@ -427,10 +494,18 @@ a {{
 </body>
 </html>"""
 
-def send_reply_email(account: dict, to_email: str, subject: str, in_reply_to: str, draft_reply: str):
+def send_reply_email(
+    account: dict,
+    to_email: str,
+    subject: str,
+    in_reply_to: str,
+    draft_reply: str,
+    is_custom: bool = False,
+):
     """
     Sends email reply via SMTP with In-Reply-To, References, standard From header,
     Message-ID domain override, and MIMEMultipart alternative (text/plain + text/html).
+    If is_custom=True, human personal signature is used instead of AI/Gemini signature.
     """
     smtp_server = account["smtp_server"]
     smtp_port = int(account["smtp_port"])
@@ -477,11 +552,12 @@ def send_reply_email(account: dict, to_email: str, subject: str, in_reply_to: st
             logger.info(f"Thread headers set: In-Reply-To={ref_id}, References={ref_id}")
 
     # Attach text/plain
-    part_plain = MIMEText(draft_reply, "plain", "utf-8")
+    plain_content = format_custom_reply_plain(draft_reply) if is_custom else draft_reply
+    part_plain = MIMEText(plain_content, "plain", "utf-8")
     msg.attach(part_plain)
 
     # Attach text/html
-    html_content = convert_text_to_clean_html(draft_reply)
+    html_content = convert_text_to_clean_html(draft_reply, is_custom=is_custom)
     part_html = MIMEText(html_content, "html", "utf-8")
     msg.attach(part_html)
 

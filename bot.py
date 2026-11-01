@@ -85,9 +85,10 @@ def _account_from_pending(p: dict) -> dict:
         "app_password": p["app_password"],
     }
 
-async def send_pending_safely(pending: dict, body: str):
+async def send_pending_safely(pending: dict, body: str, is_custom: bool = False):
     """
     Atomic, double-click-proof send. PENDING -> SENDING -> SENT (or back to PENDING on failure).
+    If is_custom=True, human personal signature is used instead of AI assistant signature.
     """
     if not await database.claim_reply_for_send(pending["id"]):
         return False, "Bu e-posta zaten gönderiliyor veya gönderilmiş (mükerrer gönderim engellendi)."
@@ -101,6 +102,7 @@ async def send_pending_safely(pending: dict, body: str):
                 pending["subject"] or "Re:",
                 pending["message_id"],
                 body,
+                is_custom,
             ),
             timeout=150,
         )
@@ -835,8 +837,7 @@ async def handle_user_text_input(update: Update, context: ContextTypes.DEFAULT_T
             "app_password": pending["app_password"]
         }
 
-        sent_ok, err_str = await send_pending_safely(pending, custom_text)
-
+        sent_ok, err_str = await send_pending_safely(pending, custom_text, is_custom=True)
 
         orig_chat_id = context.user_data.pop("custom_chat_id", None)
         orig_msg_id = context.user_data.pop("custom_message_id", None)
@@ -860,7 +861,7 @@ async def handle_user_text_input(update: Update, context: ContextTypes.DEFAULT_T
                         f"<b>Konu:</b> {html.escape(pending['subject'])}\n\n"
                         f"✍️ <b>Gönderilen Özel Yanıt:</b>\n{html.escape(safe_html_truncate(custom_text, 2500))}\n\n"
                         f"━━━━━━━━━━━━━━━━━━━━\n"
-                        f"✅ <b>ÖZEL YANIT GÖNDERİLDİ</b>\n"
+                        f"✅ <b>ÖZEL YANIT BİZZAT GÖNDERİLDİ</b>\n"
                         f"🗓️ <i>{datetime.now().strftime('%d.%m.%Y %H:%M:%S')}</i>"
                     )
                     await context.bot.edit_message_text(

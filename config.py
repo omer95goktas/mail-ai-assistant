@@ -38,6 +38,11 @@ TRANSPARENCY_NOTE = _env(
     f"Sistemdeki her işlem {OWNER_ADDRESS_POSSESSIVE} denetimindedir ve gerekli durumlarda "
     f"kendisi doğrudan iletişime geçecektir."
 )
+# Elle yazılan özel yanıtlarda ("Kendim Yaz") imzanın altına eklenecek not
+CUSTOM_REPLY_NOTE = _env(
+    "CUSTOM_REPLY_NOTE",
+    f"Bu mesaj {OWNER_FULL_NAME} tarafından doğrudan yazılmıştır."
+)
 
 # ---------------- Çalışma ayarları ----------------
 DB_PATH = _env("DB_PATH", str(BASE_DIR / "data" / "assistant.db"))
