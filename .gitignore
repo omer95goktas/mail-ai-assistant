@@ -28,3 +28,10 @@ logs/
 Thumbs.db
 # Local deployment backups
 backup_*/
+
+# Rotated logs and temporary backups
+*.log.*
+assistant.log*
+*.bak
+*.bak_*
+*.orig

@@ -1,3 +1,5 @@
+import os
+import io
 import imaplib
 import smtplib
 import email
@@ -5,6 +7,7 @@ from email.header import decode_header, Header
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.utils import formatdate, make_msgid, parseaddr, formataddr
+from pathlib import Path
 import re
 import html
 import time
@@ -13,6 +16,14 @@ from bs4 import BeautifulSoup
 import config
 
 logger = logging.getLogger(__name__)
+
+ATTACHMENTS_DIR = Path(config.BASE_DIR) / "data" / "attachments"
+try:
+    ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(ATTACHMENTS_DIR.parent, 0o700)
+    os.chmod(ATTACHMENTS_DIR, 0o700)
+except Exception:
+    pass
 
 def decode_mime_words(raw_header):
     if not raw_header:
@@ -75,6 +86,124 @@ def extract_body(msg) -> str:
         soup = BeautifulSoup(html_text, "html.parser")
         return soup.get_text(separator="\n", strip=True)
     return ""
+
+def extract_body_and_attachments(msg, msg_id: str = "") -> tuple[str, list[dict]]:
+    """
+    Extracts plain/HTML body text AND parses all email attachments.
+    For PDFs, extracts text via pypdf (up to 10 pages).
+    Saves attachments to data/attachments/<msg_id>/ for download in Telegram.
+    Returns: (body_text, attachments_list)
+    """
+    body_text = ""
+    html_text = ""
+    attachments = []
+
+    safe_folder_name = re.sub(r"[^\w\-]", "_", msg_id)[:50] if msg_id else "general"
+    msg_att_dir = ATTACHMENTS_DIR / safe_folder_name
+
+    if msg.is_multipart():
+        for part in msg.walk():
+            content_type = (part.get_content_type() or "").lower()
+            content_disposition = str(part.get("Content-Disposition", ""))
+            raw_filename = part.get_filename()
+
+            is_attachment = ("attachment" in content_disposition.lower()) or bool(raw_filename)
+
+            if is_attachment:
+                filename = decode_mime_words(raw_filename) if raw_filename else "ek_dosya"
+                filename = os.path.basename(filename.replace("\\", "/"))
+                filename = re.sub(r'[\\/*?:"<>|\x00-\x1f]', "_", filename).replace("..", "_").strip(" .")
+                filename = (filename[:120] if filename else "ek_dosya") or "ek_dosya"
+                payload = part.get_payload(decode=True)
+                if not payload:
+                    continue
+
+                size_bytes = len(payload)
+                if size_bytes > 1024 * 1024:
+                    size_str = f"{size_bytes / (1024 * 1024):.1f} MB"
+                else:
+                    size_str = f"{max(1, round(size_bytes / 1024))} KB"
+
+                extracted_text = ""
+                if "pdf" in content_type or filename.lower().endswith(".pdf"):
+                    try:
+                        from pypdf import PdfReader
+                        reader = PdfReader(io.BytesIO(payload))
+                        pages_text = []
+                        for page in reader.pages[:10]:
+                            t = page.extract_text()
+                            if t:
+                                pages_text.append(t.strip())
+                        extracted_text = "\n".join(pages_text)[:4000]
+                    except Exception as e:
+                        logger.warning(f"PDF extract error for {filename}: {e}")
+                elif "text/" in content_type or filename.lower().endswith((".txt", ".csv", ".json", ".log")):
+                    try:
+                        charset = part.get_content_charset() or "utf-8"
+                        extracted_text = payload.decode(charset, errors="replace")[:3000]
+                    except Exception:
+                        pass
+
+                file_path_str = None
+                if size_bytes <= 25 * 1024 * 1024:
+                    try:
+                        msg_att_dir.mkdir(parents=True, exist_ok=True)
+                        os.chmod(msg_att_dir, 0o700)
+                        dest_file = (msg_att_dir / filename).resolve()
+                        if dest_file.parent != msg_att_dir.resolve():
+                            raise ValueError("Blocked path traversal in attachment filename")
+                        dest_file.write_bytes(payload)
+                        os.chmod(dest_file, 0o600)
+                        file_path_str = str(dest_file)
+                    except Exception as e_save:
+                        logger.warning(f"Could not save attachment {filename}: {e_save}")
+
+                attachments.append({
+                    "filename": filename,
+                    "content_type": content_type,
+                    "size_bytes": size_bytes,
+                    "size_str": size_str,
+                    "extracted_text": extracted_text,
+                    "file_path": file_path_str
+                })
+                continue
+
+            payload = part.get_payload(decode=True)
+            if not payload:
+                continue
+
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                decoded_part = payload.decode(charset, errors="replace")
+            except Exception:
+                decoded_part = payload.decode("utf-8", errors="replace")
+
+            if content_type == "text/plain":
+                body_text += decoded_part + "\n"
+            elif content_type == "text/html":
+                html_text += decoded_part + "\n"
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            charset = msg.get_content_charset() or "utf-8"
+            try:
+                text = payload.decode(charset, errors="replace")
+            except Exception:
+                text = payload.decode("utf-8", errors="replace")
+
+            if msg.get_content_type() == "text/html":
+                html_text = text
+            else:
+                body_text = text
+
+    final_body = ""
+    if body_text.strip():
+        final_body = body_text.strip()
+    elif html_text.strip():
+        soup = BeautifulSoup(html_text, "html.parser")
+        final_body = soup.get_text(separator="\n", strip=True)
+
+    return final_body, attachments
 
 def is_mailing_list_or_ignored(msg) -> tuple[bool, str]:
     """
@@ -227,6 +356,12 @@ def fetch_unseen_emails(account: dict):
                     subject = decode_mime_words(msg.get("Subject", "")).strip() or "(Konusuz)"
                     is_ignored, ignore_reason = is_mailing_list_or_ignored(msg)
 
+                    # If account explicitly allows group / mailing list emails, do not ignore!
+                    if is_ignored and account.get("ignore_groups", 1) == 0:
+                        logger.info(f"Account {account.get('email_address')} allows group mails; processing as normal: '{subject}'")
+                        is_ignored = False
+                        ignore_reason = ""
+
                     group_key, group_name = None, None
                     if is_ignored:
                         try:
@@ -236,11 +371,12 @@ def fetch_unseen_emails(account: dict):
                             logger.warning(f"Group info extraction failed: {e_grp}")
 
                     body = ""
+                    attachments = []
                     if not is_ignored or group_key:
                         try:
-                            body = extract_body(msg)
+                            body, attachments = extract_body_and_attachments(msg, msg_id)
                         except Exception as e_body:
-                            logger.warning(f"Body extraction failed for {msg_id}: {e_body}")
+                            logger.warning(f"Body/attachments extraction failed for {msg_id}: {e_body}")
                             body = "(İçerik okunamadı)"
 
                     results.append({
@@ -249,6 +385,7 @@ def fetch_unseen_emails(account: dict):
                         "sender": sender,
                         "subject": subject,
                         "body": body,
+                        "attachments": attachments,
                         "is_ignored": is_ignored,
                         "ignore_reason": ignore_reason,
                         "group_key": group_key,
@@ -284,7 +421,8 @@ def mark_email_as_seen(account: dict, message_id: str):
     """
     return True
 
-def _signature_html(closing: str = "Saygılarımla,") -> str:
+def _signature_html(owner_name: str = None, closing: str = "Saygılarımla,") -> str:
+    owner = (owner_name or "").strip() or config.OWNER_FULL_NAME
     url = config.SIGNATURE_URL
     link = ""
     if url:
@@ -294,44 +432,45 @@ def _signature_html(closing: str = "Saygılarımla,") -> str:
     return (
         f'<p style="margin-top: 20px; margin-bottom: 0; line-height: 1.6;">'
         f'{html.escape(closing)}<br>'
-        f'{html.escape(config.ASSISTANT_SIGNATURE_NAME)}<br>'
-        f'Onaylayan: {html.escape(config.OWNER_FULL_NAME)}'
+        f'<strong>{html.escape(owner)} Kişisel Yapay Zekâ Asistanı</strong>'
         f'{link}'
         f'</p>'
     )
 
 
-def _custom_signature_html(closing: str = "Saygılarımla,") -> str:
+def _custom_signature_html(owner_name: str = None, closing: str = "Saygılarımla,") -> str:
     """
     Elle yazılan özel yanıtlar için imza:
     Saygılarımla / <Sahip Adı> / (Bu mesaj <Sahip Adı> tarafından doğrudan yazılmıştır.) / <site>
-    Gemini veya asistan adı KESİNLİKLE yer almaz.
+    Yapay zeka veya asistan adı KESİNLİKLE yer almaz.
     """
+    owner = (owner_name or "").strip() or config.OWNER_FULL_NAME
     url = config.SIGNATURE_URL
     link = ""
     if url:
         host = config.site_host()
         link = (f'<br><a href="{html.escape(url)}" style="color: #1a73e8; text-decoration: underline;" '
                 f'target="_blank" rel="noopener">{html.escape(host)}</a>')
-    note = getattr(config, "CUSTOM_REPLY_NOTE", f"Bu mesaj {config.OWNER_FULL_NAME} tarafından doğrudan yazılmıştır.")
+    note = f"Bu mesaj {owner} tarafından doğrudan yazılmıştır."
     note_line = f'<br><span style="color: #5f6368; font-size: 13px;"><em>{html.escape(note)}</em></span>' if note else ""
     return (
         f'<p style="margin-top: 20px; margin-bottom: 0; line-height: 1.6;">'
         f'{html.escape(closing)}<br>'
-        f'<strong>{html.escape(config.OWNER_FULL_NAME)}</strong>'
+        f'<strong>{html.escape(owner)}</strong>'
         f'{note_line}'
         f'{link}'
         f'</p>'
     )
 
 
-def format_signature_html(text: str, is_custom: bool = False) -> tuple[str, str]:
+def format_signature_html(text: str, is_custom: bool = False, owner_name: str = None) -> tuple[str, str]:
     """
     Metnin sonundaki imzayı ayırır; (gövde_metni, imza_html) döndürür.
-    is_custom=True ise Gemini/asistan imzası yerine doğrudan sahibin özel imzası kullanılır.
+    is_custom=True ise asistan imzası yerine doğrudan sahibin özel imzası kullanılır.
     """
+    owner = (owner_name or "").strip() or config.OWNER_FULL_NAME
     lines = text.strip().splitlines()
-    owner_clean = config.OWNER_FULL_NAME.replace("İ", "i").replace("I", "ı").lower()
+    owner_clean = owner.replace("İ", "i").replace("I", "ı").lower()
     if is_custom:
         markers = [m for m in (
             owner_clean,
@@ -340,10 +479,11 @@ def format_signature_html(text: str, is_custom: bool = False) -> tuple[str, str]
             "bizzat yazılmıştır",
         ) if m]
     else:
-        asst_clean = config.ASSISTANT_SIGNATURE_NAME.replace("İ", "i").replace("I", "ı").lower()
         markers = [m for m in (
             owner_clean,
-            asst_clean,
+            "yapay zekâ asistanı",
+            "yapay zeka asistanı",
+            "kişisel yapay zekâ",
             "onaylayan",
             "gemini",
         ) if m]
@@ -357,7 +497,7 @@ def format_signature_html(text: str, is_custom: bool = False) -> tuple[str, str]
 
     if idx_sig == -1:
         sig_fn = _custom_signature_html if is_custom else _signature_html
-        return text.strip(), sig_fn()
+        return text.strip(), sig_fn(owner)
 
     # İmzanın ilk satırını bul
     start = idx_sig
@@ -406,14 +546,14 @@ def format_custom_reply_plain(text: str) -> str:
     return "\n".join(out_lines).strip()
 
 
-def convert_text_to_clean_html(text: str, is_custom: bool = False) -> str:
+def convert_text_to_clean_html(text: str, is_custom: bool = False, owner_name: str = None) -> str:
     """
     Converts plain text reply into clean, spam-optimized HTML where no raw URLs appear naked.
     URLs are converted into semantic anchor text (e.g. Uygulama Vitrini, Google Play Mağazası),
     and signature matches:
     the configured assistant signature (or personal signature for custom replies).
     """
-    body_text, sig_html = format_signature_html(text, is_custom=is_custom)
+    body_text, sig_html = format_signature_html(text, is_custom=is_custom, owner_name=owner_name)
     body_escaped = html.escape(body_text)
 
     # 1. Replace known label + URL patterns (e.g. "Google Play: https://...")
@@ -512,27 +652,32 @@ def send_reply_email(
     email_address = account["email_address"]
     app_password = account["app_password"]
 
-    _, clean_to = parseaddr(to_email)
-    if not clean_to:
-        clean_to = to_email.strip()
+    def _clean_hdr(val: str) -> str:
+        return re.sub(r"[\r\n\x00]+", " ", str(val or "")).strip()
 
-    reply_subj = subject.strip()
+    _, clean_to = parseaddr(_clean_hdr(to_email))
+    if not clean_to:
+        clean_to = _clean_hdr(to_email)
+
+    reply_subj = _clean_hdr(subject)
     if in_reply_to and not reply_subj.lower().startswith("re:"):
         reply_subj = f"Re: {reply_subj}"
 
     # 1. Clean sender address and format standard From header
-    _, sender_email = parseaddr(email_address)
+    _, sender_email = parseaddr(_clean_hdr(email_address))
     if not sender_email:
-        sender_email = email_address.strip()
+        sender_email = _clean_hdr(email_address)
 
     # 2. Override Message-ID domain to prevent @debian local hostname
     domain = sender_email.split("@")[-1] if "@" in sender_email else ""
     if not domain or domain.lower() in ["localhost", "debian"]:
         domain = None  # make_msgid falls back to the machine's FQDN
 
+    sender_display_name = _clean_hdr(account.get("sender_name") or "") or _clean_hdr(config.MAIL_FROM_NAME)
+
     # 3. Create MIMEMultipart('alternative') with text/plain + text/html
     msg = MIMEMultipart("alternative")
-    msg["From"] = formataddr((str(Header(config.MAIL_FROM_NAME, "utf-8")), sender_email))
+    msg["From"] = formataddr((str(Header(sender_display_name, "utf-8")), sender_email))
     msg["Reply-To"] = sender_email
     msg["To"] = clean_to
     msg["Subject"] = reply_subj
@@ -541,7 +686,7 @@ def send_reply_email(
 
     # 4. Strict thread header enforcement (In-Reply-To & References)
     if in_reply_to:
-        ref_id = str(in_reply_to).strip()
+        ref_id = _clean_hdr(in_reply_to)
         if ref_id:
             if not ref_id.startswith("<"):
                 ref_id = f"<{ref_id}"
@@ -557,7 +702,7 @@ def send_reply_email(
     msg.attach(part_plain)
 
     # Attach text/html
-    html_content = convert_text_to_clean_html(draft_reply, is_custom=is_custom)
+    html_content = convert_text_to_clean_html(draft_reply, is_custom=is_custom, owner_name=sender_display_name)
     part_html = MIMEText(html_content, "html", "utf-8")
     msg.attach(part_html)
 

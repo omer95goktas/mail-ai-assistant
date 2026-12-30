@@ -114,6 +114,7 @@ def daily_backup(state: dict):
         return
     try:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(BACKUP_DIR, 0o700)
         target = BACKUP_DIR / f"assistant_{time.strftime('%Y%m%d')}.db"
         src = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=30)
         dst = sqlite3.connect(str(target))
@@ -121,6 +122,7 @@ def daily_backup(state: dict):
             src.backup(dst)
         src.close()
         dst.close()
+        os.chmod(target, 0o600)
         backups = sorted(BACKUP_DIR.glob("assistant_*.db"))
         for old in backups[:-7]:
             old.unlink(missing_ok=True)
@@ -129,6 +131,25 @@ def daily_backup(state: dict):
     except Exception as e:
         print(f"[Watchdog] Backup failed: {e}", file=sys.stderr)
 
+
+
+def cleanup_old_attachments(max_age_days: int = 14):
+    att_root = BASE_DIR / "data" / "attachments"
+    if not att_root.exists():
+        return
+    cutoff = time.time() - (max_age_days * 86400)
+    try:
+        for entry in att_root.iterdir():
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 def disk_check(state: dict):
     try:
@@ -162,6 +183,7 @@ def main():
                 return
 
         daily_backup(state)
+        cleanup_old_attachments(14)
         disk_check(state)
     finally:
         save_state(state)

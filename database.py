@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import aiosqlite
 from pathlib import Path
 import config
@@ -9,6 +10,13 @@ def get_db():
     return aiosqlite.connect(str(db_path), timeout=10.0)
 
 async def init_db():
+    db_file = Path(config.DB_PATH)
+    db_dir = db_file.parent
+    db_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(db_dir, 0o700)
+    except Exception:
+        pass
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")
@@ -25,6 +33,9 @@ async def init_db():
                 app_password TEXT NOT NULL,
                 is_active INTEGER NOT NULL DEFAULT 1,
                 check_interval_seconds INTEGER NOT NULL DEFAULT 60,
+                mode TEXT NOT NULL DEFAULT 'full',
+                ignore_groups INTEGER NOT NULL DEFAULT 1,
+                sender_name TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
@@ -94,6 +105,7 @@ async def init_db():
                 sender TEXT,
                 subject TEXT,
                 body TEXT,
+                attachments_json TEXT,
                 status TEXT DEFAULT 'QUEUED',
                 attempts INTEGER DEFAULT 0,
                 last_error TEXT,
@@ -103,6 +115,21 @@ async def init_db():
             );
         """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_queue_status ON inbox_queue(status)")
+
+        # --- MIGRATIONS FOR V2 (account mode, ignore_groups, queue attachments) ---
+        cur_acc = await db.execute("PRAGMA table_info(accounts)")
+        acc_cols = {row["name"] for row in await cur_acc.fetchall()}
+        if "mode" not in acc_cols:
+            await db.execute("ALTER TABLE accounts ADD COLUMN mode TEXT NOT NULL DEFAULT 'full'")
+        if "ignore_groups" not in acc_cols:
+            await db.execute("ALTER TABLE accounts ADD COLUMN ignore_groups INTEGER NOT NULL DEFAULT 1")
+        if "sender_name" not in acc_cols:
+            await db.execute("ALTER TABLE accounts ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''")
+
+        cur_q = await db.execute("PRAGMA table_info(inbox_queue)")
+        q_cols = {row["name"] for row in await cur_q.fetchall()}
+        if "attachments_json" not in q_cols:
+            await db.execute("ALTER TABLE inbox_queue ADD COLUMN attachments_json TEXT")
 
         # Recover rows stuck in SENDING (process died mid-send)
         await db.execute("UPDATE pending_replies SET status='PENDING' WHERE status='SENDING'")
@@ -116,24 +143,40 @@ async def init_db():
         await db.execute("CREATE INDEX IF NOT EXISTS idx_pending_account ON pending_replies(account_id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_processed_acc_msg ON processed_messages(account_id, message_id)")
 
+        # --- SETTINGS TABLE (In-chat dynamic configuration and multi-provider keys) ---
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
         await db.commit()
+    try:
+        if Path(config.DB_PATH).exists():
+            os.chmod(config.DB_PATH, 0o600)
+    except Exception:
+        pass
 
 async def add_account(email_address: str, imap_server: str, imap_port: int,
                       smtp_server: str, smtp_port: int, app_password: str,
-                      check_interval_seconds: int = 60) -> int:
+                      check_interval_seconds: int = 60, mode: str = "full",
+                      ignore_groups: int = 1, sender_name: str = "") -> int:
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("""
-            INSERT INTO accounts (email_address, imap_server, imap_port, smtp_server, smtp_port, app_password, check_interval_seconds)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO accounts (email_address, imap_server, imap_port, smtp_server, smtp_port, app_password, check_interval_seconds, mode, ignore_groups, sender_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(email_address) DO UPDATE SET
                 imap_server=excluded.imap_server,
                 imap_port=excluded.imap_port,
                 smtp_server=excluded.smtp_server,
                 smtp_port=excluded.smtp_port,
                 app_password=excluded.app_password,
+                sender_name=CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE accounts.sender_name END,
                 is_active=1
-        """, (email_address, imap_server, imap_port, smtp_server, smtp_port, app_password, check_interval_seconds))
+        """, (email_address, imap_server, imap_port, smtp_server, smtp_port, app_password, check_interval_seconds, mode, ignore_groups, sender_name.strip()))
         await db.commit()
         return cursor.lastrowid
 
@@ -163,6 +206,24 @@ async def delete_account(account_id: int) -> bool:
 async def toggle_account(account_id: int, is_active: int) -> bool:
     async with get_db() as db:
         cursor = await db.execute("UPDATE accounts SET is_active = ? WHERE id = ?", (is_active, account_id))
+        await db.commit()
+        return cursor.rowcount > 0
+
+async def update_account_mode(account_id: int, mode: str) -> bool:
+    async with get_db() as db:
+        cursor = await db.execute("UPDATE accounts SET mode = ? WHERE id = ?", (mode, account_id))
+        await db.commit()
+        return cursor.rowcount > 0
+
+async def update_account_ignore_groups(account_id: int, ignore_groups: int) -> bool:
+    async with get_db() as db:
+        cursor = await db.execute("UPDATE accounts SET ignore_groups = ? WHERE id = ?", (ignore_groups, account_id))
+        await db.commit()
+        return cursor.rowcount > 0
+
+async def update_account_sender_name(account_id: int, sender_name: str) -> bool:
+    async with get_db() as db:
+        cursor = await db.execute("UPDATE accounts SET sender_name = ? WHERE id = ?", (sender_name.strip(), account_id))
         await db.commit()
         return cursor.rowcount > 0
 
@@ -201,7 +262,7 @@ async def get_pending_reply(reply_id: int):
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("""
-            SELECT p.*, a.email_address, a.smtp_server, a.smtp_port, a.imap_server, a.imap_port, a.app_password
+            SELECT p.*, a.email_address, a.smtp_server, a.smtp_port, a.imap_server, a.imap_port, a.app_password, a.sender_name
             FROM pending_replies p
             JOIN accounts a ON p.account_id = a.id
             WHERE p.id = ?
@@ -221,6 +282,36 @@ async def get_pending_list(limit: int = 10):
             LIMIT ?
         """, (limit,))
         return [dict(r) for r in await cursor.fetchall()]
+
+async def get_pending_count() -> int:
+    async with get_db() as db:
+        cur = await db.execute("SELECT COUNT(*) FROM pending_replies WHERE status = 'PENDING'")
+        row = await cur.fetchone()
+        return row[0] if row else 0
+
+async def clear_all_pending_replies() -> list[int]:
+    """Marks all PENDING replies as SEEN (no reply needed) and returns the list of affected IDs."""
+    async with get_db() as db:
+        cur = await db.execute("SELECT id FROM pending_replies WHERE status = 'PENDING'")
+        rows = await cur.fetchall()
+        ids = [r[0] for r in rows]
+        if ids:
+            await db.execute("UPDATE pending_replies SET status = 'SEEN' WHERE status = 'PENDING'")
+            await db.commit()
+        return ids
+
+async def restore_pending_replies(reply_ids: list[int]) -> int:
+    """Restores previously bulk-cleared SEEN replies back to PENDING."""
+    if not reply_ids:
+        return 0
+    placeholders = ",".join("?" for _ in reply_ids)
+    async with get_db() as db:
+        cur = await db.execute(
+            f"UPDATE pending_replies SET status = 'PENDING' WHERE status = 'SEEN' AND id IN ({placeholders})",
+            tuple(reply_ids)
+        )
+        await db.commit()
+        return cur.rowcount
 
 async def get_latest_pending_reply():
     async with get_db() as db:
@@ -252,12 +343,12 @@ async def claim_reply_for_send(reply_id: int) -> bool:
         return cursor.rowcount > 0
 
 # ---------------- Durable inbox queue ----------------
-async def enqueue_incoming(account_id: int, message_id: str, sender: str, subject: str, body: str) -> bool:
+async def enqueue_incoming(account_id: int, message_id: str, sender: str, subject: str, body: str, attachments_json: str = None) -> bool:
     async with get_db() as db:
         cursor = await db.execute("""
-            INSERT OR IGNORE INTO inbox_queue (account_id, message_id, sender, subject, body)
-            VALUES (?, ?, ?, ?, ?)
-        """, (account_id, message_id, sender, subject, (body or "")[:20000]))
+            INSERT OR IGNORE INTO inbox_queue (account_id, message_id, sender, subject, body, attachments_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (account_id, message_id, sender, subject, (body or "")[:20000], attachments_json))
         await db.commit()
         return cursor.rowcount > 0
 
@@ -265,11 +356,22 @@ async def get_queued_items(limit: int = 5):
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("""
-            SELECT q.*, a.email_address, a.smtp_server, a.smtp_port, a.imap_server, a.imap_port, a.app_password
+            SELECT q.*, a.email_address, a.smtp_server, a.smtp_port, a.imap_server, a.imap_port, a.app_password, a.mode, a.ignore_groups, a.sender_name
             FROM inbox_queue q JOIN accounts a ON q.account_id = a.id
             WHERE q.status = 'QUEUED' ORDER BY q.id ASC LIMIT ?
         """, (limit,))
         return [dict(r) for r in await cursor.fetchall()]
+
+async def get_queue_item_by_id(queue_id: int):
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("""
+            SELECT q.*, a.email_address, a.smtp_server, a.smtp_port, a.imap_server, a.imap_port, a.app_password, a.mode, a.ignore_groups, a.sender_name
+            FROM inbox_queue q JOIN accounts a ON q.account_id = a.id
+            WHERE q.id = ?
+        """, (queue_id,))
+        row = await cursor.fetchone()
+        return dict(row) if row else None
 
 async def set_queue_pending_id(queue_id: int, pending_id: int):
     async with get_db() as db:
@@ -349,3 +451,60 @@ async def get_stats():
             "processed_count": processed_cnt,
             "db_size_kb": round(db_size_kb, 2)
         }
+
+# --- SETTINGS MANAGEMENT (ASYNC & SYNC) ---
+
+async def get_setting(key: str, default: str = None) -> str | None:
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT value FROM settings WHERE key = ?", (key,))
+        row = await cur.fetchone()
+        return row["value"] if row else default
+
+async def set_setting(key: str, value: str):
+    async with get_db() as db:
+        await db.execute("""
+            INSERT INTO settings (key, value, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP
+        """, (key, str(value)))
+        await db.commit()
+
+async def get_all_settings() -> dict:
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT key, value FROM settings")
+        rows = await cur.fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
+async def delete_setting(key: str):
+    async with get_db() as db:
+        await db.execute("DELETE FROM settings WHERE key = ?", (key,))
+        await db.commit()
+
+def get_setting_sync(key: str, default: str = None) -> str | None:
+    db_path = str(Path(config.DB_PATH))
+    try:
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM settings WHERE key = ?", (key,))
+        row = cur.fetchone()
+        conn.close()
+        return row["value"] if row else default
+    except Exception:
+        return default
+
+def get_all_settings_sync() -> dict:
+    db_path = str(Path(config.DB_PATH))
+    try:
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT key, value FROM settings")
+        rows = cur.fetchall()
+        res = {r["key"]: r["value"] for r in rows}
+        conn.close()
+        return res
+    except Exception:
+        return {}

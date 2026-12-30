@@ -1,3 +1,4 @@
+import os
 import asyncio
 import logging
 import logging.handlers
@@ -29,14 +30,42 @@ file_handler = logging.handlers.RotatingFileHandler(
     encoding="utf-8"
 )
 
+class _TokenRedactFilter(logging.Filter):
+    """Ensures TELEGRAM_BOT_TOKEN never leaks into log files or systemd journal."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        tok = getattr(config, "TELEGRAM_BOT_TOKEN", "")
+        if tok:
+            if isinstance(record.msg, str) and tok in record.msg:
+                record.msg = record.msg.replace(tok, "<REDACTED_TOKEN>")
+            if record.args:
+                args_seq = record.args if isinstance(record.args, tuple) else (record.args,)
+                record.args = tuple(
+                    (a.replace(tok, "<REDACTED_TOKEN>") if isinstance(a, str) and tok in a else a)
+                    for a in args_seq
+                )
+        return True
+
+_redact_filter = _TokenRedactFilter()
+file_handler.addFilter(_redact_filter)
+_stream_handler = logging.StreamHandler(sys.stdout)
+_stream_handler.addFilter(_redact_filter)
+
+try:
+    os.chmod(config.BASE_DIR / "assistant.log", 0o600)
+except Exception:
+    pass
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
     handlers=[
-        logging.StreamHandler(sys.stdout),
+        _stream_handler,
         file_handler
     ]
 )
+# Silence httpx/httpcore INFO logs that print full request URLs containing the bot token
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("mailagent")
 
 async def background_loop(app: Application):
@@ -70,7 +99,9 @@ async def post_init(application: Application):
     await group_assistant.init_tables()
     try:
         await application.bot.set_my_commands([
+            BotCommand("ayarlar", "Sistem ve yapay zeka kontrol paneli"),
             BotCommand("bekleyenler", "Onay bekleyen taslaklar"),
+            BotCommand("bekleyenleri_sifirla", "Bekleyen tüm taslakları yanıtlamadan sıfırla"),
             BotCommand("gruplar", "Gruplar ve bildirim modları"),
             BotCommand("ozet", "Grup özetini şimdi gönder"),
             BotCommand("kelimeler", "Anahtar kelime alarmları"),
@@ -120,6 +151,9 @@ async def post_shutdown(application: Application):
 def main():
     if not config.TELEGRAM_BOT_TOKEN:
         logger.critical("TELEGRAM_BOT_TOKEN is missing in .env file!")
+        sys.exit(1)
+    if not config.TELEGRAM_ADMIN_CHAT_ID:
+        logger.critical("TELEGRAM_ADMIN_CHAT_ID is missing or 0 in .env file!")
         sys.exit(1)
 
     logger.info("Building Telegram application...")

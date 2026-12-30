@@ -1,11 +1,13 @@
+import os
+import json
 import html
 import asyncio
 import logging
 import psutil
 from datetime import datetime
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, NetworkError, TimedOut, RetryAfter
+from telegram.error import BadRequest, NetworkError, TimedOut, RetryAfter, Conflict
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -19,22 +21,43 @@ from telegram.ext import (
 import config
 import database
 import mail_service
-from ai_service import AIService
+from ai_service import AIService, PROVIDERS, mask_key, test_provider_credentials, get_provider_models
 import app_catalog
 import group_assistant
 
 logger = logging.getLogger(__name__)
 
+# Global AI Service instance
+
+def get_main_reply_keyboard() -> ReplyKeyboardMarkup:
+    """Alt sabit sohbet klavyesi."""
+    return ReplyKeyboardMarkup(
+        [
+            ["⚙️ Ayarlar", "📊 Durum"],
+            ["📬 Hesaplar", "📥 Bekleyenler"],
+            ["⚡ Kontrol Et", "ℹ️ Yardım"]
+        ],
+        resize_keyboard=True
+    )
+
+ai_service = AIService()
+
 # Conversation states for /hesap_ekle
-STATE_EMAIL, STATE_IMAP, STATE_SMTP, STATE_PASSWORD = range(4)
+STATE_EMAIL, STATE_NAME, STATE_IMAP, STATE_SMTP, STATE_PASSWORD = range(5)
 
 def admin_only(func):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
+        admin_id = getattr(config, "TELEGRAM_ADMIN_CHAT_ID", 0)
         user_id = update.effective_user.id if update.effective_user else None
         chat_id = update.effective_chat.id if update.effective_chat else None
-        if user_id != config.TELEGRAM_ADMIN_CHAT_ID and chat_id != config.TELEGRAM_ADMIN_CHAT_ID:
-            logger.warning(f"Unauthorized access from user {user_id}, chat {chat_id}")
-            if update.effective_message:
+        if not admin_id or (user_id != admin_id and chat_id != admin_id):
+            logger.warning(f"Unauthorized access blocked from user={user_id}, chat={chat_id}")
+            if update.callback_query:
+                try:
+                    await update.callback_query.answer("⛔ Yetkisiz erişim.", show_alert=True)
+                except Exception:
+                    pass
+            elif update.effective_message:
                 await update.effective_message.reply_text("⛔ Yetkisiz erişim. Bu bot yalnızca yöneticisine yanıt verir.")
             return
         return await func(update, context, *args, **kwargs)
@@ -46,13 +69,14 @@ def safe_html_truncate(text: str, max_chars: int = 3800) -> str:
         return text or ""
     return text[:max_chars - 40] + "\n\n<i>[Uzunluk sınırı nedeniyle kısaltıldı]</i>"
 
-def get_approval_keyboard(pending_id: int) -> InlineKeyboardMarkup:
+def get_approval_keyboard(pending_id: int, attachments: list = None, queue_id: int = None) -> InlineKeyboardMarkup:
     """
-    Returns the 4-button interactive approval keyboard:
+    Returns the interactive approval keyboard:
     [✅ Onayla] | [✍️ Kendim Yaz]
     [🔄 Yeniden Üret] | [👁️ Okundu Yap]
+    And optional attachment download buttons.
     """
-    return InlineKeyboardMarkup([
+    keyboard = [
         [
             InlineKeyboardButton("✅ Onayla", callback_data=f"send:{pending_id}"),
             InlineKeyboardButton("✍️ Kendim Yaz", callback_data=f"custom:{pending_id}")
@@ -61,7 +85,15 @@ def get_approval_keyboard(pending_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🔄 Yeniden Üret", callback_data=f"regen:{pending_id}"),
             InlineKeyboardButton("👁️ Okundu Yap", callback_data=f"mark_seen:{pending_id}")
         ]
-    ])
+    ]
+    if attachments and queue_id:
+        for idx, a in enumerate(attachments[:3]):
+            if a.get("file_path") and os.path.exists(a["file_path"]):
+                btn_name = a.get("filename") or "Ek Dosya"
+                if len(btn_name) > 24:
+                    btn_name = btn_name[:21] + "..."
+                keyboard.append([InlineKeyboardButton(f"📎 {btn_name} İndir", callback_data=f"dl_q:{queue_id}:{idx}")])
+    return InlineKeyboardMarkup(keyboard)
 
 # ===================== RELIABILITY HELPERS =====================
 import re as _re
@@ -80,9 +112,12 @@ def _account_from_pending(p: dict) -> dict:
         "email_address": p["email_address"],
         "smtp_server": p["smtp_server"],
         "smtp_port": p["smtp_port"],
-        "imap_server": p["imap_server"],
-        "imap_port": p["imap_port"],
-        "app_password": p["app_password"],
+        "imap_server": p.get("imap_server"),
+        "imap_port": p.get("imap_port"),
+        "app_password": p.get("app_password"),
+        "mode": p.get("mode", "full"),
+        "ignore_groups": p.get("ignore_groups", 1),
+        "sender_name": p.get("sender_name", ""),
     }
 
 async def send_pending_safely(pending: dict, body: str, is_custom: bool = False):
@@ -149,7 +184,7 @@ async def global_error_handler(update, context: ContextTypes.DEFAULT_TYPE):
     """Never let a handler exception go unnoticed; tell the admin what failed."""
     logger.error("Unhandled exception in handler", exc_info=context.error)
     try:
-        if isinstance(context.error, (NetworkError, TimedOut)) and not isinstance(context.error, BadRequest):
+        if isinstance(context.error, (NetworkError, TimedOut, Conflict)) and not isinstance(context.error, BadRequest):
             return  # transient, PTB retries polling itself
         await context.bot.send_message(
             chat_id=config.TELEGRAM_ADMIN_CHAT_ID,
@@ -159,66 +194,102 @@ async def global_error_handler(update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
+DISCLAIMER_TEXT = """⚖️ <b>Yasal Bilgilendirme ve Sorumluluk Reddi</b>
+━━━━━━━━━━━━━━━━━━━━
+Bu asistan, kullanıcının belirlediği bağımsız 3. taraf yapay zekâ sağlayıcılarının (Google Gemini, Groq, OpenAI, Anthropic, DeepSeek vb.) API altyapısını kullanarak e-posta analizi, özetleme ve yanıt taslağı hazırlama hizmeti sunar.
+
+<b>1. Üçüncü Taraf API Hizmetleri:</b>
+Kullanılan yapay zekâ modelleri bağımsız sağlayıcılar tarafından işletilmektedir. Sağlayıcıların API kota aşımları, fiyatlandırma politikaları, hizmet kesintileri veya model yanıt gecikmelerinden bu yazılım ve geliştiricisi sorumlu tutulamaz.
+
+<b>2. Maliyet ve Ücretlendirme:</b>
+Google Gemini ve Groq gibi sağlayıcılar tamamen ücretsiz kullanım kotaları sunmaktadır. OpenAI, Anthropic gibi ücretli API servislerinin kullanımından doğacak her türlü maliyet tamamen kullanıcıya aittir.
+
+<b>3. İçerik Doğruluğu ve Nihai Onay:</b>
+Yapay zekâ modelleri tarafından üretilen e-posta özetleri ve yanıt taslakları tavsiye niteliğindedir. E-postalar kullanıcı onayı olmadan (otomatik katalog yanıtları hariç) gönderilmez. Gönderilen tüm içeriğin nihai kontrolü ve hukuki sorumluluğu kullanıcıya aittir.
+
+<b>4. Veri Güvenliği:</b>
+API anahtarlarınız ve e-posta şifreleriniz yalnızca yerel sunucunuzdaki veritabanında saklanır; üçüncü şahıslara veya geliştiriciye iletilmez. Telegram üzerinden gönderdiğiniz hassas API anahtarı mesajları işlem anında sohbetten otomatik olarak silinir."""
+
 @admin_only
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg1 = (
-        "👋 <b>Yapay Zekâ E-posta Asistanı — Yardım</b>\n\n"
-        f"Gelen kutunuzu {config.CHECK_INTERVAL} saniyede bir tarar. Kişisel e-postalara Gemini ile taslak hazırlar, "
-        "grup e-postalarını okundu sayıp arşivler ve size özet verir. Bana komut yerine "
-        "<b>normal cümlelerle de yazabilirsiniz.</b>\n\n"
-        "📩 <b>1. Kişisel e-postalar</b>\n"
-        "Her yeni e-posta özet ve önerilen yanıtla gelir. Altındaki butonlar:\n"
-        "• <b>✅ Onayla</b>: Taslağı karşı tarafa gönderir.\n"
-        "• <b>✍️ Kendim Yaz</b>: Sizin yazacağınız metni gönderir (vazgeçmek için /iptal).\n"
-        "• <b>🔄 Yeniden Üret</b>: Farklı üslupla yeni taslak hazırlar.\n"
-        "• <b>👁️ Okundu Yap</b>: Yanıt göndermeden kapatır.\n"
-        "Uygulama indirme linki soran e-postalara otomatik yanıt verilir ve size rapor gelir.\n"
-        "Hızlı yazılı komutlar: <b>gönder</b>, <b>okundu yap</b>, <b>yeniden üret</b> "
-        "(en son bekleyen taslağa uygulanır).\n\n"
-        "📚 <b>2. Grup e-postaları (Google Grupları vb.)</b>\n"
-        "Okundu olarak işaretlenir, arşivlenir. Her grubun bir modu vardır:\n"
-        "• <b>📰 Özet</b> (varsayılan): 3 saatte bir madde madde özet gelir.\n"
-        "• <b>⚡ Anlık</b>: Her ileti hemen size gelir.\n"
-        "• <b>🔕 Sessiz</b>: Hiç bildirim gelmez, sadece arşivlenir.\n"
-        "Modu özetlerin altındaki butonlarla, /gruplar ile veya yazarak değiştirebilirsiniz.\n\n"
-        "🔔 <b>3. Anahtar kelime alarmı</b>\n"
-        "Adınız veya uygulamalarınızın adı herhangi bir grupta geçerse (sessiz gruplar dahil) anında haber verilir.\n\n"
-        "🌙 <b>4. Sessiz saatler</b>: 00:00–08:00 arası özet gönderilmez, birikenler sabah gelir.\n"
-        "☀️ <b>5. Sabah raporu</b>: Her sabah 08:00'den sonra son 24 saatin özeti gelir.\n"
-        "🔍 <b>6. Arşivde soru</b>: Grup e-postaları hakkında soru sorabilirsiniz."
-    )
-    msg2 = (
-        "💬 <b>Bana yazabileceğiniz örnek cümleler</b>\n"
-        "• “Duyurular grubundan bana mail atma”\n"
-        "• “Destek grubundan gelenleri hemen bildir”\n"
-        "• “Haber grubunu özete al”\n"
-        "• “Hangi gruplardan mail geliyor?”\n"
-        "• “Şimdi bir özet ver”\n"
-        "• “Özetleri 6 saatte bir gönder”\n"
-        "• “Sessiz saatler 23 ile 9 arası olsun”\n"
-        "• “Proje adımı da takip et: Örnek Uygulama”\n"
-        "• “Dün destek grubunda hangi sorunlar konuşuldu?”\n\n"
-        "📌 <b>Komutlar</b>\n"
-        "• /bekleyenler — Onay bekleyen taslaklar\n"
-        "• /gruplar — Gruplar ve modları (butonlu)\n"
-        "• /ozet — Grup özetini şimdi gönder\n"
-        "• /kelimeler — Takip edilen anahtar kelimeler\n"
-        "• /rapor — Günlük raporu şimdi göster\n"
-        "• /kontrol_et — Gelen kutusunu hemen tara\n"
-        "• /durum — Sistem durumu\n"
-        "• /iptaller — İptal edilen yanıtlar, /geri_al &lt;id&gt; ile geri alınır\n"
-        "• /hesaplar, /hesap_ekle, /hesap_sil &lt;id&gt; — E-posta hesapları\n"
-        "• /vitrin — Uygulama kataloğu (tanımlıysa)\n"
-        "• /hakkinda — Geliştirici ve sistem hakkında\n"
-        "• /iptal — Yazma/düzenleme modundan çık\n"
-        "• /yardim — Bu sayfa\n\n"
-        "🛡️ Sistem kendini izler: çökerse otomatik ayağa kalkar, e-postalar kalıcı kuyrukta tutulur, "
-        "her gün veritabanı yedeği alınır."
-    )
+    has_api_key = bool(ai_service.api_key)
+    if not has_api_key:
+        setup_alert = """⚠️ <b>ÖNEMLİ: Yapay Zekâ API Anahtarı Henüz Ayarlanmadı</b>
+━━━━━━━━━━━━━━━━━━━━
+Asistanın e-postaları analiz edebilmesi ve yanıt taslağı hazırlayabilmesi için bir yapay zekâ servisine bağlanması gerekir.
+
+Sunucuya girmeden, doğrudan buradan 1 dakikada kurmak için lütfen aşağıdaki butona dokunun:"""
+        setup_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🚀 Hızlı Kurulum Sihirbazını Başlat", callback_data="wizard:start")]
+        ])
+        await update.effective_message.reply_text(setup_alert, parse_mode=ParseMode.HTML, reply_markup=setup_kb)
+
+    msg1 = f"""👋 <b>Yapay Zekâ E-posta Asistanı — Yardım</b>
+
+Gelen kutunuzu {config.CHECK_INTERVAL} saniyede bir tarar. Kişisel e-postalara yapay zekâ ile taslak hazırlar, grup e-postalarını okundu sayıp arşivler ve size özet verir. Bana komut yerine <b>normal cümlelerle de yazabilirsiniz.</b>
+
+📩 <b>1. Kişisel e-postalar</b>
+Her yeni e-posta özet ve önerilen yanıtla gelir. Altındaki butonlar:
+• <b>✅ Onayla</b>: Taslağı karşı tarafa gönderir.
+• <b>✍️ Kendim Yaz</b>: Sizin yazacağınız metni gönderir (vazgeçmek için /iptal).
+• <b>🔄 Yeniden Üret</b>: Farklı üslupla yeni taslak hazırlar.
+• <b>👁️ Okundu Yap</b>: Yanıt göndermeden kapatır.
+Uygulama indirme linki soran e-postalara otomatik yanıt verilir ve size rapor gelir.
+Hızlı yazılı komutlar: <b>gönder</b>, <b>okundu yap</b>, <b>yeniden üret</b> (en son bekleyen taslağa uygulanır).
+
+📚 <b>2. Grup e-postaları (Google Grupları vb.)</b>
+Okundu olarak işaretlenir, arşivlenir. Her grubun bir modu vardır:
+• <b>📰 Özet</b> (varsayılan): 3 saatte bir madde madde özet gelir.
+• <b>⚡ Anlık</b>: Her ileti hemen size gelir.
+• <b>🔕 Sessiz</b>: Hiç bildirim gelmez, sadece arşivlenir.
+Modu özetlerin altındaki butonlarla, /gruplar ile veya yazarak değiştirebilirsiniz.
+
+🔔 <b>3. Anahtar kelime alarmı</b>
+Adınız veya uygulamalarınızın adı herhangi bir grupta geçerse (sessiz gruplar dahil) anında haber verilir.
+
+🌙 <b>4. Sessiz saatler</b>: 00:00–08:00 arası özet gönderilmez, birikenler sabah gelir.
+☀️ <b>5. Sabah raporu</b>: Her sabah 08:00'den sonra son 24 saatin özeti gelir.
+🔍 <b>6. Arşivde soru</b>: Grup e-postaları hakkında soru sorabilirsiniz."""
+
+    msg2 = """💬 <b>Bana yazabileceğiniz örnek cümleler</b>
+• “Duyurular grubundan bana mail atma”
+• “Destek grubundan gelenleri hemen bildir”
+• “Haber grubunu özete al”
+• “Hangi gruplardan mail geliyor?”
+• “Şimdi bir özet ver”
+• “Özetleri 6 saatte bir gönder”
+• “Sessiz saatler 23 ile 9 arası olsun”
+• “Proje adımı da takip et: Örnek Uygulama”
+• “Dün destek grubunda hangi sorunlar konuşuldu?”
+
+📌 <b>Komutlar</b>
+• /kurulum — Adım adım yapay zekâ kurulum sihirbazı
+• /ayarlar — Yapay zekâ sağlayıcı ve model yönetimi
+• /bekleyenler — Onay bekleyen taslaklar (tek tuşla sıfırlama destekli)
+• /bekleyenleri_sifirla — Bekleyen tüm taslakları yanıtlamadan sıfırla
+• /gruplar — Gruplar ve modları (butonlu)
+• /ozet — Grup özetini şimdi gönder
+• /kelimeler — Takip edilen anahtar kelimeler
+• /rapor — Günlük raporu şimdi göster
+• /kontrol_et — Gelen kutusunu hemen tara
+• /durum — Sistem ve yapay zekâ durumu
+• /iptaller — İptal edilen yanıtlar, <code>/geri_al &lt;id&gt;</code> ile geri alınır
+• /hesaplar, /hesap_ekle, <code>/hesap_sil &lt;id&gt;</code> — E-posta hesapları
+• /vitrin — Uygulama kataloğu (tanımlıysa)
+• /hakkinda — Geliştirici, sistem ve sorumluluk reddi
+• /iptal — Yazma/düzenleme modundan çık
+• /yardim — Bu sayfa
+
+🛡️ Sistem kendini izler: çökerse otomatik ayağa kalkar, e-postalar kalıcı kuyrukta tutulur, her gün veritabanı yedeği alınır."""
+
     help_kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🚀 Kurulum Sihirbazı", callback_data="wizard:start"),
+            InlineKeyboardButton("⚙️ Sistem Ayarları", callback_data="settings:main")
+        ],
         [InlineKeyboardButton("ℹ️ Geliştirici ve Sistem Hakkında", callback_data="about:show")]
     ])
-    await update.effective_message.reply_text(msg1, parse_mode=ParseMode.HTML)
+    await update.effective_message.reply_text(msg1, parse_mode=ParseMode.HTML, reply_markup=get_main_reply_keyboard())
     await update.effective_message.reply_text(msg2, parse_mode=ParseMode.HTML, reply_markup=help_kb)
 
 
@@ -229,19 +300,18 @@ async def cmd_hakkinda(update: Update, context: ContextTypes.DEFAULT_TYPE):
     dev_showcase = getattr(config, "DEV_SHOWCASE", "https://apps.omergoktas.net")
     dev_email = getattr(config, "DEV_EMAIL", "mail@omergoktas.net")
 
-    text = (
-        "🤖 <b>Yapay Zekâ E-posta Asistanı</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Bu asistan; gelen kutunuzu otomatik denetleyen, kişisel e-postalara Gemini yapay zekâ "
-        "modeliyle onaylı yanıt taslakları üreten, e-posta gruplarını okundu sayıp arşivleyen "
-        "ve periyodik özetler sunan otonom bir sistemdir.\n\n"
-        f"👨‍💻 <b>Geliştirici:</b> {html.escape(dev_name)}\n"
-        "💡 <i>\"Paylaşılmayan bilgi, bilgi değildir.\"</i>\n\n"
-        f"🌐 <b>Kişisel Site:</b> {html.escape(dev_website)}\n"
-        f"📱 <b>Uygulama Vitrini:</b> {html.escape(dev_showcase)}\n"
-        f"✉️ <b>İletişim:</b> <code>{html.escape(dev_email)}</code>\n\n"
-        "Aşağıdaki butonları kullanarak web sitelerine doğrudan gidebilir veya iletişim e-postasını kopyalayabilirsiniz:"
-    )
+    text = f"""🤖 <b>Yapay Zekâ E-posta Asistanı</b>
+━━━━━━━━━━━━━━━━━━━━
+Bu asistan; gelen kutunuzu otomatik denetleyen, kişisel e-postalara yapay zekâ ile onaylı yanıt taslakları üreten, e-posta gruplarını okundu sayıp arşivleyen ve periyodik özetler sunan otonom bir sistemdir.
+
+👨‍💻 <b>Geliştirici:</b> {html.escape(dev_name)}
+💡 <i>"Paylaşılmayan bilgi, bilgi değildir."</i>
+
+🌐 <b>Kişisel Site:</b> {html.escape(dev_website)}
+📱 <b>Uygulama Vitrini:</b> {html.escape(dev_showcase)}
+✉️ <b>İletişim:</b> <code>{html.escape(dev_email)}</code>
+
+Aşağıdaki butonları kullanarak web sitelerine doğrudan gidebilir veya iletişim e-postasını kopyalayabilirsiniz:"""
 
     site_btn_text = dev_website.replace("https://", "").replace("http://", "").rstrip("/")
     showcase_btn_text = dev_showcase.replace("https://", "").replace("http://", "").rstrip("/")
@@ -253,6 +323,7 @@ async def cmd_hakkinda(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ],
         [
             InlineKeyboardButton(f"✉️ {dev_email}", callback_data="about:email"),
+            InlineKeyboardButton("⚖️ Sorumluluk Reddi", callback_data="about:disclaimer"),
         ]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
@@ -263,6 +334,7 @@ async def cmd_hakkinda(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
 
 
+@admin_only
 async def handle_about_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data or ""
@@ -275,9 +347,507 @@ async def handle_about_callback(update: Update, context: ContextTypes.DEFAULT_TY
             "<i>(Adresin üzerine dokunarak kolayca kopyalayabilirsiniz.)</i>",
             parse_mode=ParseMode.HTML
         )
+    elif data == "about:disclaimer":
+        await query.answer()
+        await query.message.reply_text(DISCLAIMER_TEXT, parse_mode=ParseMode.HTML)
     elif data == "about:show":
         await query.answer()
         await cmd_hakkinda(update, context)
+
+
+# --- KURULUM SİHİRBAZI (/kurulum) ---
+
+@admin_only
+async def cmd_kurulum(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Adım adım yapay zekâ ve asistan kurulum sihirbazı."""
+    text = """🚀 <b>Yapay Zekâ E-posta Asistanı Kurulum Sihirbazı</b>
+━━━━━━━━━━━━━━━━━━━━
+Hoş geldiniz! Bu sihirbaz sayesinde sunucuda hiçbir kod düzenlemeden, asistanınızı doğrudan Telegram üzerinden birkaç adımda çalışır hale getirebilirsiniz.
+
+⚖️ <b>Önemli Bilgilendirme:</b>
+Bu asistan bağımsız yapay zekâ sağlayıcıları (Google Gemini, Groq, OpenAI, Anthropic, DeepSeek) aracılığıyla çalışır. Sağlayıcı kotaları, model yanıtları ve olası harici maliyetler kullanıcının sorumluluğundadır.
+
+💡 <i>Tavsiye: Ücretli aboneliğiniz yoksa tamamen ücretsiz API kotaları sunan Google Gemini veya Groq'u tercih edebilirsiniz.</i>
+
+Kuruluma başlamak için aşağıdaki butona dokunun:"""
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Okudum, Kabul Ediyorum ve Başla", callback_data="wizard:step_prov")],
+        [InlineKeyboardButton("⚖️ Tam Sorumluluk Reddi Metni", callback_data="wizard:disclaimer_full")]
+    ])
+    if update.callback_query:
+        await update.callback_query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    else:
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@admin_only
+async def handle_wizard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data or ""
+    await query.answer()
+
+    if data == "wizard:start":
+        await cmd_kurulum(update, context)
+
+    elif data == "wizard:disclaimer_full":
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Okudum, Kabul Ediyorum ve Devam Et", callback_data="wizard:step_prov")]
+        ])
+        await query.message.reply_text(DISCLAIMER_TEXT, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    elif data == "wizard:step_prov":
+        await database.set_setting("disclaimer_accepted", "1")
+        text = """🤖 <b>1. Adım: Yapay Zekâ Sağlayıcınızı Seçin</b>
+━━━━━━━━━━━━━━━━━━━━
+Asistanınızın e-postaları analiz etmesi ve yanıt taslakları hazırlaması için kullanılacak servisi seçin:
+
+• <b>Google Gemini</b>: Zengin Türkçe desteği (Ücretsiz kota var)
+• <b>Groq</b>: Ultra hızlı Llama 3.3 modeli (Tamamen ücretsiz ve yüksek limit)
+• <b>OpenAI</b>: ChatGPT modelleri (GPT-4o / GPT-4o-mini - Ücretli API)
+• <b>DeepSeek</b>: Yüksek zekâ ve ekonomik modeller
+• <b>Claude</b>: Anthropic modelleri (Claude 3.5 Sonnet / Haiku)
+
+Lütfen kullanmak istediğiniz sağlayıcıya dokunun:"""
+
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🤖 Google Gemini (Önerilen / Ücretsiz)", callback_data="wizard:prov:gemini")],
+            [InlineKeyboardButton("⚡ Groq (Llama 3.3 / Ücretsiz)", callback_data="wizard:prov:groq")],
+            [InlineKeyboardButton("🧠 OpenAI (ChatGPT API)", callback_data="wizard:prov:openai")],
+            [InlineKeyboardButton("🔮 DeepSeek API", callback_data="wizard:prov:deepseek")],
+            [InlineKeyboardButton("🎭 Anthropic Claude", callback_data="wizard:prov:claude")],
+            [InlineKeyboardButton("❌ İptal Et", callback_data="wizard:cancel")]
+        ])
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    elif data.startswith("wizard:prov:"):
+        prov = data.split(":", 2)[2]
+        p_info = PROVIDERS.get(prov)
+        if not p_info:
+            await query.message.reply_text("Geçersiz sağlayıcı.")
+            return
+
+        context.user_data["awaiting_api_key_provider"] = prov
+        context.user_data["is_in_wizard"] = True
+
+        text = f"""🔑 <b>{p_info['name']} API Anahtarınızı Girin</b>
+━━━━━━━━━━━━━━━━━━━━
+Asistanın bağlanabilmesi için {p_info['name']} API anahtarına ihtiyaç vardır.
+
+🌐 <b>API Anahtarınızı buradan alabilirsiniz:</b>
+{p_info['doc_url']}
+
+Lütfen aldığınız API anahtarını kopyalayıp bu sohbete <b>mesaj olarak gönderin</b>.
+
+🔒 <i>Güvenlik Notu: Gönderdiğiniz mesaj işlendikten sonra güvenlik amacıyla sohbetten otomatik olarak silinecektir.</i>"""
+
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ İptal Et", callback_data="wizard:cancel")]
+        ])
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    elif data == "wizard:cancel":
+        context.user_data.pop("awaiting_api_key_provider", None)
+        context.user_data.pop("is_in_wizard", None)
+        await query.message.reply_text("❌ Kurulum sihirbazı iptal edildi.")
+
+    elif data.startswith("wizard:set_model:"):
+        model_name = data.split(":", 2)[2]
+        await database.set_setting("ai_model", model_name)
+        ai_service.model = model_name
+
+        accs = await database.get_accounts(active_only=True)
+        p_name = PROVIDERS.get(ai_service.provider, {}).get("name", ai_service.provider)
+
+        if not accs:
+            text = f"""🎉 <b>Yapay Zekâ Kurulumu Başarıyla Tamamlandı!</b>
+━━━━━━━━━━━━━━━━━━━━
+• <b>Aktif Sağlayıcı:</b> {p_name}
+• <b>Aktif Model:</b> <code>{html.escape(model_name)}</code>
+
+Son adım olarak e-postalarınızı takip edebilmek için bir e-posta hesabı ekleyin."""
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📧 İlk E-posta Hesabını Ekle (/hesap_ekle)", callback_data="wizard:info_acc")]
+            ])
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        else:
+            text = f"""🎉 <b>Kurulum Başarıyla Tamamlandı!</b>
+━━━━━━━━━━━━━━━━━━━━
+• <b>Aktif Sağlayıcı:</b> {p_name}
+• <b>Aktif Model:</b> <code>{html.escape(model_name)}</code>
+
+Kayıtlı {len(accs)} e-posta hesabınız taranmaya devam ediyor. İstediğiniz zaman /ayarlar ile modelinizi veya sağlayıcınızı değiştirebilirsiniz."""
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+    elif data == "wizard:info_acc":
+        await query.message.reply_text(
+            "📬 E-posta hesabınızı eklemek için lütfen /hesap_ekle komutuna dokunun."
+        )
+
+
+# --- MERKEZİ HİYERARŞİK AYARLAR VE KONTROL PANELİ (/ayarlar) ---
+
+@admin_only
+async def cmd_ayarlar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Merkezi hiyerarşik sistem ve asistan kontrol paneli."""
+    settings = await database.get_all_settings()
+    cur_prov = settings.get("ai_provider") or ai_service.provider
+    cur_model = settings.get("ai_model") or ai_service.model
+    p_info = PROVIDERS.get(cur_prov, PROVIDERS["gemini"])
+
+    accounts = await database.get_accounts()
+    active_acc = sum(1 for a in accounts if a.get("is_active"))
+    total_acc = len(accounts)
+
+    pending_count = await database.get_pending_count()
+
+    cpu_p = psutil.cpu_percent(interval=None)
+    mem = psutil.virtual_memory()
+
+    text = f"""⚙️ <b>Sistem ve Asistan Kontrol Paneli</b>
+━━━━━━━━━━━━━━━━━━━━
+🤖 <b>Yapay Zekâ:</b> {p_info['badge']} {p_info['name']} (<code>{html.escape(cur_model)}</code>)
+📬 <b>E-posta Hesapları:</b> {active_acc} aktif / {total_acc} toplam
+⏳ <b>Bekleyen Onay:</b> {pending_count} adet
+🖥️ <b>Sunucu Kaynakları:</b> CPU: %{cpu_p} | RAM: %{mem.percent}
+
+Aşağıdaki kategorilerden işlem yapmak istediğiniz bölüme dokunun:"""
+
+    kb_rows = [
+        [InlineKeyboardButton("🧠 Yapay Zekâ ve Model Ayarları", callback_data="settings:cat_ai")],
+        [InlineKeyboardButton("📬 E-posta Hesap Yönetimi", callback_data="settings:cat_acc")],
+        [InlineKeyboardButton("📊 Canlı Sistem ve Sunucu Durumu", callback_data="settings:cat_status")],
+        [InlineKeyboardButton("👥 Grup ve Tarama Ayarları", callback_data="settings:cat_groups")],
+        [InlineKeyboardButton("ℹ️ Hakkında ve Yasal Sorumluluk", callback_data="settings:cat_about")],
+    ]
+    if pending_count > 0:
+        kb_rows.append([
+            InlineKeyboardButton(f"📥 Bekleyenler ({pending_count})", callback_data="bulk_pending:list"),
+            InlineKeyboardButton("🧹 Tümünü Sıfırla", callback_data="bulk_pending:clear_all")
+        ])
+    kb_rows.append([InlineKeyboardButton("🔄 Paneli Yenile", callback_data="settings:main")])
+    kb = InlineKeyboardMarkup(kb_rows)
+
+    if update.callback_query:
+        await update.callback_query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    else:
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@admin_only
+async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data or ""
+
+    if data == "settings:main":
+        await query.answer()
+        await cmd_ayarlar(update, context)
+
+    # --- KATEGORİ 1: YAPAY ZEKÂ VE MODEL AYARLARI ---
+    elif data == "settings:cat_ai":
+        await query.answer()
+        settings = await database.get_all_settings()
+        cur_prov = settings.get("ai_provider") or ai_service.provider
+        cur_model = settings.get("ai_model") or ai_service.model
+        cur_key = settings.get(f"{cur_prov}_api_key") or ai_service.api_key
+        fb_prov = settings.get("fallback_provider")
+        p_info = PROVIDERS.get(cur_prov, PROVIDERS["gemini"])
+        fb_info = PROVIDERS.get(fb_prov, {}).get("name", "Kapalı") if fb_prov else "Kapalı"
+
+        text = f"""🧠 <b>Yapay Zekâ ve Model Ayarları</b>
+━━━━━━━━━━━━━━━━━━━━
+🤖 <b>Aktif Sağlayıcı:</b> {p_info['badge']} {p_info['name']}
+📋 <b>Aktif Model:</b> <code>{html.escape(cur_model)}</code>
+🔑 <b>API Anahtarı:</b> <code>{mask_key(cur_key)}</code>
+🔄 <b>Yedek Sağlayıcı (Fallback):</b> {fb_info}
+
+Değiştirmek istediğiniz ayara dokunun:"""
+
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🤖 Sağlayıcı Değiştir", callback_data="settings:prov_menu")],
+            [InlineKeyboardButton("📋 Model Seç / Değiştir", callback_data="settings:model_menu")],
+            [InlineKeyboardButton("🔑 API Anahtarı Gir / Güncelle", callback_data="settings:key_menu")],
+            [InlineKeyboardButton("🔄 Yedek Sağlayıcı (Fallback) Ayarla", callback_data="settings:fb_menu")],
+            [InlineKeyboardButton("🔙 Ana Ayarlar Paneline Dön", callback_data="settings:main")]
+        ])
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    # --- KATEGORİ 2: E-POSTA HESAP YÖNETİMİ ---
+    elif data == "settings:cat_acc":
+        await query.answer()
+        accounts = await database.get_accounts()
+        total = len(accounts)
+        active = sum(1 for a in accounts if a.get("is_active"))
+
+        lines = []
+        for a in accounts:
+            st = "🟢 Aktif" if a.get("is_active") else "🔴 Pasif"
+            mode = a.get("reply_mode", "CONFIRM")
+            mode_str = "Onaylı" if mode == "CONFIRM" else ("Otomatik" if mode == "AUTO" else "Sadece İncele")
+            grp = a.get("group_mode", "DIGEST")
+            lines.append(f"• <b>{html.escape(a['email_address'])}</b>\n  └ {st} | Yanıt: {mode_str} | Grup: {grp}")
+
+        acc_summary = "\n".join(lines) if lines else "<i>Henüz kayıtlı hesap yok.</i>"
+
+        text = f"""📬 <b>E-posta Hesap Yönetimi</b>
+━━━━━━━━━━━━━━━━━━━━
+<b>Kayıtlı Hesaplar ({active}/{total} Aktif):</b>
+{acc_summary}
+
+Yapmak istediğiniz işlemi seçin:"""
+
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 Hesapları Listele ve Düzenle", callback_data="settings:act_hesaplar")],
+            [InlineKeyboardButton("➕ Yeni Hesap Ekle", callback_data="settings:acc_add")],
+            [InlineKeyboardButton("⚡ Şimdi Gelen Kutusunu Tara", callback_data="settings:act_kontrol")],
+            [InlineKeyboardButton("🔙 Ana Ayarlar Paneline Dön", callback_data="settings:main")]
+        ])
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    # --- KATEGORİ 3: DETAYLI SİSTEM DURUMU ---
+    elif data == "settings:cat_status":
+        await query.answer()
+        stats = await database.get_stats()
+        cpu_percent = psutil.cpu_percent(interval=0.2)
+        mem = psutil.virtual_memory()
+        disk = psutil.disk_usage('/')
+        apps_count = len(app_catalog.get_published_apps())
+
+        text = f"""📊 <b>Canlı Sistem ve Sunucu Durumu</b>
+━━━━━━━━━━━━━━━━━━━━
+🤖 <b>Bot Durumu:</b> 🟢 Aktif ve Çalışıyor
+🧠 <b>Yapay Zekâ:</b> {PROVIDERS.get(ai_service.provider, {}).get('badge', '🤖')} {PROVIDERS.get(ai_service.provider, {}).get('name', ai_service.provider)} (<code>{ai_service.model}</code>)
+📱 <b>Vitrin Uygulamaları:</b> {apps_count} adet yayında
+💾 <b>Veritabanı:</b> {stats['db_size_kb']} KB (SQLite WAL Modu)
+📧 <b>Hesaplar:</b> {stats['active_accounts']} aktif / {stats['total_accounts']} toplam
+⏳ <b>Bekleyen Onaylar:</b> {stats['pending_count']} adet
+✅ <b>Gönderilen Yanıtlar:</b> {stats['sent_count']} adet
+❌ <b>İptal Edilenler:</b> {stats['cancelled_count']} adet
+📬 <b>Kayıtlı İleti Kimlikleri:</b> {stats['processed_count']} adet
+
+🖥️ <b>Sunucu Kaynakları:</b>
+• CPU Kullanımı: %{cpu_percent}
+• RAM: %{mem.percent} ({round(mem.used / (1024**2), 1)} MB / {round(mem.total / (1024**2), 1)} MB)
+• Disk: %{disk.percent} (Boş: {round(disk.free / (1024**3), 1)} GB)
+• Otomatik Kontrol Aralığı: {config.CHECK_INTERVAL} saniye"""
+
+        st_rows = []
+        if stats['pending_count'] > 0:
+            st_rows.append([
+                InlineKeyboardButton(f"📥 Bekleyenler ({stats['pending_count']})", callback_data="bulk_pending:list"),
+                InlineKeyboardButton("🧹 Bekleyenleri Sıfırla", callback_data="bulk_pending:clear_all")
+            ])
+        st_rows.append([InlineKeyboardButton("🔄 Durumu Tazele", callback_data="settings:cat_status")])
+        st_rows.append([InlineKeyboardButton("🔙 Ana Ayarlar Paneline Dön", callback_data="settings:main")])
+        kb = InlineKeyboardMarkup(st_rows)
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    # --- KATEGORİ 4: GRUP VE TARAMA AYARLARI ---
+    elif data == "settings:cat_groups":
+        await query.answer()
+        text = """👥 <b>Grup ve Tarama Tercihleri</b>
+━━━━━━━━━━━━━━━━━━━━
+Grup e-postalarının bildirim modlarını, takip edilen anahtar kelimeleri veya günlük raporu buradan yönetebilirsiniz:"""
+
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📚 Gruplar ve Modları", callback_data="settings:act_gruplar")],
+            [InlineKeyboardButton("🔔 Takip Edilen Anahtar Kelimeler", callback_data="settings:act_kelimeler")],
+            [InlineKeyboardButton("☀️ Günlük Raporu Göster", callback_data="settings:act_rapor")],
+            [InlineKeyboardButton("🔙 Ana Ayarlar Paneline Dön", callback_data="settings:main")]
+        ])
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    # --- KATEGORİ 5: HAKKINDA VE YASAL BİLGİLER ---
+    elif data == "settings:cat_about":
+        await query.answer()
+        text = """ℹ️ <b>Geliştirici, Sistem ve Yasal Bilgiler</b>
+━━━━━━━━━━━━━━━━━━━━
+Geliştirici iletişim bilgileri, uygulama vitrini ve yapay zekâ kullanımına dair sorumluluk reddi metni:"""
+
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("👨‍💻 Geliştirici ve Sistem Bilgisi", callback_data="settings:act_hakkinda")],
+            [InlineKeyboardButton("⚖️ Yasal Sorumluluk Reddi", callback_data="settings:disclaimer")],
+            [InlineKeyboardButton("🔙 Ana Ayarlar Paneline Dön", callback_data="settings:main")]
+        ])
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    # --- YARDIMCI AKSİYON TETİKLEYİCİLERİ ---
+    elif data == "settings:act_hesaplar":
+        await query.answer()
+        await cmd_hesaplar(update, context)
+
+    elif data == "settings:act_kontrol":
+        await query.answer()
+        await cmd_kontrol_et(update, context)
+
+    elif data == "settings:act_gruplar":
+        await query.answer()
+        await cmd_gruplar(update, context)
+
+    elif data == "settings:act_kelimeler":
+        await query.answer()
+        await cmd_kelimeler(update, context)
+
+    elif data == "settings:act_rapor":
+        await query.answer()
+        await cmd_rapor(update, context)
+
+    elif data == "settings:act_hakkinda":
+        await query.answer()
+        await cmd_hakkinda(update, context)
+
+    elif data == "settings:disclaimer":
+        await query.answer()
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Ayarlara Dön", callback_data="settings:cat_about")]])
+        await query.message.reply_text(DISCLAIMER_TEXT, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    elif data == "settings:reload":
+        ai_service.reload()
+        await query.answer("🔄 Ayarlar yenilendi!", show_alert=True)
+        await cmd_ayarlar(update, context)
+
+    # --- AI ALT MENÜLERİ (SAĞLAYICI, MODEL, ANAHTAR, FALLBACK) ---
+    elif data == "settings:prov_menu":
+        await query.answer()
+        text = """🤖 <b>Aktif Yapay Zekâ Sağlayıcısını Değiştir</b>
+━━━━━━━━━━━━━━━━━━━━
+Kullanmak istediğiniz yeni sağlayıcıyı seçin:"""
+        kb = [
+            [InlineKeyboardButton(f"{info['badge']} {info['name']}", callback_data=f"settings:set_prov:{pid}")]
+            for pid, info in PROVIDERS.items()
+        ]
+        kb.append([InlineKeyboardButton("🔙 Yapay Zekâ Ayarlarına Dön", callback_data="settings:cat_ai")])
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+
+    elif data.startswith("settings:set_prov:"):
+        new_prov = data.split(":", 2)[2]
+        if new_prov in PROVIDERS:
+            await database.set_setting("ai_provider", new_prov)
+            def_m = PROVIDERS[new_prov]["default_model"]
+            await database.set_setting("ai_model", def_m)
+            ai_service.reload()
+
+            existing_key = await database.get_setting(f"{new_prov}_api_key")
+            if not existing_key and not getattr(config, PROVIDERS[new_prov]["api_key_env"], None):
+                context.user_data["awaiting_api_key_provider"] = new_prov
+                context.user_data["is_in_wizard"] = False
+                await query.answer("Sağlayıcı seçildi!", show_alert=True)
+                p_info = PROVIDERS[new_prov]
+                await query.message.reply_text(
+                    f"⚠️ <b>{p_info['name']}</b> için henüz API anahtarı tanımlanmamış.\n\n"
+                    f"Anahtar almak için: {p_info['doc_url']}\n\n"
+                    "Lütfen aldığınız API anahtarını mesaj olarak buraya gönderin "
+                    "(mesajınız işlendikten sonra güvenlik için otomatik silinecektir):",
+                    parse_mode=ParseMode.HTML
+                )
+            else:
+                await query.answer(f"Aktif sağlayıcı {PROVIDERS[new_prov]['name']} yapıldı!", show_alert=True)
+                await cmd_ayarlar(update, context)
+
+    elif data == "settings:model_menu":
+        await query.answer("Modeller sorgulanıyor...")
+        wait_msg = await query.message.reply_text("⏳ <i>Kullanılabilir modeller listeleniyor...</i>", parse_mode=ParseMode.HTML)
+
+        cur_prov = ai_service.provider
+        cur_key = ai_service.api_key
+        models = await asyncio.to_thread(get_provider_models, cur_prov, cur_key)
+
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+
+        text = f"""📋 <b>{PROVIDERS.get(cur_prov, {}).get('name', cur_prov)} Modelleri</b>
+━━━━━━━━━━━━━━━━━━━━
+Mevcut model: <code>{html.escape(ai_service.model)}</code>
+
+Kullanmak istediğiniz modele dokunun:"""
+
+        kb = []
+        row = []
+        for m in models[:14]:
+            row.append(InlineKeyboardButton(m, callback_data=f"settings:set_model:{m}"))
+            if len(row) == 2:
+                kb.append(row)
+                row = []
+        if row:
+            kb.append(row)
+        kb.append([InlineKeyboardButton("🔙 Yapay Zekâ Ayarlarına Dön", callback_data="settings:cat_ai")])
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+
+    elif data.startswith("settings:set_model:"):
+        model_name = data.split(":", 2)[2]
+        await database.set_setting("ai_model", model_name)
+        ai_service.model = model_name
+        await query.answer(f"Model seçildi: {model_name}", show_alert=True)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Yapay Zekâ Ayarlarına Dön", callback_data="settings:cat_ai")]])
+        await query.message.reply_text(f"✅ <b>Aktif Model Güncellendi:</b> <code>{html.escape(model_name)}</code>", parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    elif data == "settings:key_menu":
+        await query.answer()
+        settings = await database.get_all_settings()
+        text = """🔑 <b>API Anahtarı Yönetimi</b>
+━━━━━━━━━━━━━━━━━━━━
+Anahtarını girmek veya güncellemek istediğiniz sağlayıcıya dokunun:"""
+
+        kb = []
+        for pid, p_info in PROVIDERS.items():
+            k_val = settings.get(f"{pid}_api_key") or getattr(config, p_info["api_key_env"], "")
+            kb.append([InlineKeyboardButton(f"{p_info['badge']} {p_info['name']}: {mask_key(k_val)}", callback_data=f"settings:input_key:{pid}")])
+        kb.append([InlineKeyboardButton("🔙 Yapay Zekâ Ayarlarına Dön", callback_data="settings:cat_ai")])
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+
+    elif data.startswith("settings:input_key:"):
+        prov = data.split(":", 2)[2]
+        p_info = PROVIDERS.get(prov)
+        if not p_info:
+            await query.answer("Geçersiz sağlayıcı.")
+            return
+        await query.answer()
+        context.user_data["awaiting_api_key_provider"] = prov
+        context.user_data["is_in_wizard"] = False
+        text = f"""🔑 <b>{p_info['name']} API Anahtarını Güncelle</b>
+━━━━━━━━━━━━━━━━━━━━
+🌐 Anahtar alma adresi:
+{p_info['doc_url']}
+
+Lütfen yeni API anahtarını sohbete mesaj olarak gönderin.
+🔒 <i>Gönderdiğiniz mesaj güvenlik için işlendikten sonra hemen silinecektir.</i>
+Vazgeçmek için /iptal yazabilirsiniz."""
+
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+    elif data == "settings:fb_menu":
+        await query.answer()
+        settings = await database.get_all_settings()
+        cur_fb = settings.get("fallback_provider") or "Kapalı"
+        text = f"""🔄 <b>Yedek Sağlayıcı (Fallback) Seçimi</b>
+━━━━━━━━━━━━━━━━━━━━
+Birincil yapay zekâ sağlayıcısı geçici olarak yanıt vermediğinde (örneğin aşırı yoğunluk/503 durumunda) devreye girecek yedek sağlayıcıyı belirleyin.
+
+Mevcut durum: <b>{cur_fb}</b>"""
+
+        kb = [
+            [InlineKeyboardButton("❌ Yedek Sağlayıcıyı Kaldır", callback_data="settings:set_fb:none")]
+        ]
+        for pid, p_info in PROVIDERS.items():
+            if pid != ai_service.provider:
+                kb.append([InlineKeyboardButton(f"{p_info['badge']} {p_info['name']}", callback_data=f"settings:set_fb:{pid}")])
+        kb.append([InlineKeyboardButton("🔙 Yapay Zekâ Ayarlarına Dön", callback_data="settings:cat_ai")])
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+
+    elif data.startswith("settings:set_fb:"):
+        fb_p = data.split(":", 2)[2]
+        if fb_p == "none":
+            await database.delete_setting("fallback_provider")
+            ai_service.fallback_provider = None
+            await query.answer("Yedek sağlayıcı kaldırıldı.", show_alert=True)
+        else:
+            await database.set_setting("fallback_provider", fb_p)
+            ai_service.fallback_provider = fb_p
+            await query.answer(f"Yedek sağlayıcı: {fb_p}", show_alert=True)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Yapay Zekâ Ayarlarına Dön", callback_data="settings:cat_ai")]])
+        await query.message.reply_text(f"🔄 <b>Yedek Sağlayıcı Ayarlandı:</b> {fb_p}", parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 @admin_only
@@ -298,29 +868,146 @@ async def cmd_vitrin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text += "<i>Not: Katalog her sorguda güncel olarak okunur.</i>"
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
+def format_account_card(acc: dict) -> str:
+    status_icon = "🟢 Aktif (Taranıyor)" if acc.get("is_active", 1) else "🔴 Pasif (Durduruldu)"
+    is_rep = (acc.get("mode") == "report_only")
+    mode_label = "📋 Sadece Raporla ve Okundu Yap" if is_rep else "🤖 Tam Asistan (Yanıt Taslaklı)"
+    grp_allowed = (acc.get("ignore_groups", 1) == 0)
+    grp_label = "🔔 Açık (Grup mailleri işlenir)" if grp_allowed else "🔕 Kapalı (Filtrelenir)"
+    sender_name = (acc.get("sender_name") or "").strip() or config.OWNER_FULL_NAME
+    return (
+        f"📧 <b>E-posta:</b> <code>{html.escape(acc['email_address'])}</code>\n"
+        f"👤 <b>Hesap Sahibi / Gönderici:</b> {html.escape(sender_name)}\n"
+        f"• <b>Durum:</b> {status_icon}\n"
+        f"• <b>Çalışma Modu:</b> {mode_label}\n"
+        f"• <b>Grup Bildirimi:</b> {grp_label}\n"
+        f"• <b>IMAP:</b> <code>{html.escape(acc['imap_server'])}:{acc['imap_port']}</code> | <b>SMTP:</b> <code>{html.escape(acc['smtp_server'])}:{acc['smtp_port']}</code>"
+    )
+
+def get_account_keyboard(acc: dict) -> InlineKeyboardMarkup:
+    acc_id = acc["id"]
+    is_active = acc.get("is_active", 1)
+    status_btn = "🔴 Pasife Al" if is_active else "🟢 Aktif Et"
+    is_rep = (acc.get("mode") == "report_only")
+    mode_btn = "🔄 Moda Geç: 🤖 Tam Asistan" if is_rep else "🔄 Moda Geç: 📋 Sadece Raporla"
+    grp_allowed = (acc.get("ignore_groups", 1) == 0)
+    grp_btn = "🔕 Grupları Filtrele" if grp_allowed else "🔔 Grup Maillerini Aç"
+
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(mode_btn, callback_data=f"btn_mode:{acc_id}")],
+        [
+            InlineKeyboardButton(status_btn, callback_data=f"btn_status:{acc_id}"),
+            InlineKeyboardButton(grp_btn, callback_data=f"btn_grp:{acc_id}")
+        ],
+        [
+            InlineKeyboardButton("✏️ İsim Değiştir", callback_data=f"btn_name:{acc_id}"),
+            InlineKeyboardButton("🗑️ Hesabı Sil", callback_data=f"btn_del:{acc_id}")
+        ]
+    ])
+
 @admin_only
 async def cmd_hesaplar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg_target = update.effective_message or (update.callback_query.message if update.callback_query else None)
     accounts = await database.get_accounts()
     if not accounts:
-        await update.message.reply_text(
+        await msg_target.reply_text(
             "📭 Henüz kayıtlı e-posta hesabı bulunmuyor.\n"
             "Yeni hesap eklemek için /hesap_ekle komutunu kullanabilirsiniz.",
             parse_mode=ParseMode.HTML
         )
         return
 
-    text = "📋 <b>Kayıtlı E-posta Hesapları:</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+    await msg_target.reply_text("📋 <b>Kayıtlı E-posta Hesapları ve Ayarları:</b>\n<i>Aşağıdaki butonlara dokunarak modu, durumu veya grup ayarını anında değiştirebilirsiniz.</i>", parse_mode=ParseMode.HTML)
     for acc in accounts:
-        status_icon = "🟢 Aktif" if acc["is_active"] else "🔴 Pasif"
-        text += (
-            f"<b>ID: {acc['id']}</b> | <code>{html.escape(acc['email_address'])}</code>\n"
-            f"• Durum: {status_icon}\n"
-            f"• IMAP: <code>{html.escape(acc['imap_server'])}:{acc['imap_port']}</code>\n"
-            f"• SMTP: <code>{html.escape(acc['smtp_server'])}:{acc['smtp_port']}</code>\n"
-            f"• İşlem: /hesap_sil_{acc['id']} | /durum_degis_{acc['id']}\n\n"
+        await msg_target.reply_text(
+            text=format_account_card(acc),
+            parse_mode=ParseMode.HTML,
+            reply_markup=get_account_keyboard(acc)
         )
-    text += "Yeni bir hesap eklemek için: /hesap_ekle"
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+    await msg_target.reply_text("➕ Yeni bir hesap eklemek için: /hesap_ekle")
+
+@admin_only
+async def cmd_mod_degis(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args
+    acc_id = None
+    if args and args[0].isdigit():
+        acc_id = int(args[0])
+    elif update.message.text.startswith("/mod_degis_"):
+        part = update.message.text.split("_")[-1]
+        if part.isdigit():
+            acc_id = int(part)
+
+    if not acc_id:
+        await update.message.reply_text("Kullanım: <code>/mod_degis &lt;hesap_id&gt;</code> (Örn: <code>/mod_degis 1</code>)", parse_mode=ParseMode.HTML)
+        return
+
+    acc = await database.get_account(acc_id)
+    if not acc:
+        await update.message.reply_text(f"❌ ID {acc_id} olan hesap bulunamadı.")
+        return
+
+    current_mode = acc.get("mode", "full")
+    new_mode = "report_only" if current_mode == "full" else "full"
+    await database.update_account_mode(acc_id, new_mode)
+
+    if new_mode == "report_only":
+        msg = (
+            f"✅ <b>Hesap Modu Güncellendi:</b>\n"
+            f"<b>Hesap:</b> <code>{html.escape(acc['email_address'])}</code>\n"
+            f"<b>Yeni Mod:</b> 📋 <b>Sadece Raporla ve Okundu Yap</b>\n\n"
+            f"<i>Bu hesaba gelen mailler yalnızca özetlenip okundu işaretlenecektir; gereksiz yanıt taslağı üretilmeyecektir.</i>"
+        )
+    else:
+        msg = (
+            f"✅ <b>Hesap Modu Güncellendi:</b>\n"
+            f"<b>Hesap:</b> <code>{html.escape(acc['email_address'])}</code>\n"
+            f"<b>Yeni Mod:</b> 🤖 <b>Tam Asistan Modu</b>\n\n"
+            f"<i>Bu hesaba gelen özel maillere yapay zekâ yanıt taslağı hazırlayacak ve onay butonları sunacaktır.</i>"
+        )
+    msg_target = update.effective_message or (update.callback_query.message if update.callback_query else None)
+    durum_kb = None
+    if stats['pending_count'] > 0:
+        durum_kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton(f"📥 Bekleyenleri Gör ({stats['pending_count']})", callback_data="bulk_pending:list"),
+            InlineKeyboardButton("🧹 Tümünü Sıfırla", callback_data="bulk_pending:clear_all")
+        ]])
+    await msg_target.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=durum_kb)
+
+@admin_only
+async def cmd_grup_degis(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args
+    acc_id = None
+    if args and args[0].isdigit():
+        acc_id = int(args[0])
+    elif update.message.text.startswith("/grup_degis_"):
+        part = update.message.text.split("_")[-1]
+        if part.isdigit():
+            acc_id = int(part)
+
+    if not acc_id:
+        await update.message.reply_text("Kullanım: <code>/grup_degis &lt;hesap_id&gt;</code> (Örn: <code>/grup_degis 1</code>)", parse_mode=ParseMode.HTML)
+        return
+
+    acc = await database.get_account(acc_id)
+    if not acc:
+        await update.message.reply_text(f"❌ ID {acc_id} olan hesap bulunamadı.")
+        return
+
+    current_val = acc.get("ignore_groups", 1)
+    new_val = 0 if current_val == 1 else 1
+    await database.update_account_ignore_groups(acc_id, new_val)
+
+    if new_val == 0:
+        desc = "🔔 <b>Açık</b>\n<i>Grup/bülten e-postaları filtrelenmeyecek, normal gelen e-posta gibi anında işlenecektir.</i>"
+    else:
+        desc = "🔕 <b>Kapalı (Filtreleniyor)</b>\n<i>Grup/bülten e-postaları bireysel gelen kutusunu meşgul etmeyecek; /gruplar altında toplanacaktır.</i>"
+
+    await update.message.reply_text(
+        f"✅ <b>Grup Bildirimi Ayarı Güncellendi:</b>\n"
+        f"<b>Hesap:</b> <code>{html.escape(acc['email_address'])}</code>\n"
+        f"<b>Durum:</b> {desc}",
+        parse_mode=ParseMode.HTML
+    )
 
 @admin_only
 async def cmd_durum_degis(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -363,6 +1050,34 @@ async def cmd_hesap_sil(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🗑️ <b>{html.escape(acc['email_address'])}</b> hesabı veritabanından silindi.", parse_mode=ParseMode.HTML)
 
 @admin_only
+async def cmd_isim_degistir(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args
+    if not args or len(args) < 2 or not args[0].isdigit():
+        await update.message.reply_text(
+            "ℹ️ <b>Kullanım:</b> <code>/isim_degistir &lt;hesap_id&gt; &lt;Yeni Ad Soyad&gt;</code>\n"
+            "<b>Örnek:</b> <code>/isim_degistir 1 Ömer Göktaş</code>\n\n"
+            "Hesap ID'lerini görmek için: /hesaplar",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    acc_id = int(args[0])
+    new_name = " ".join(args[1:]).strip()
+    acc = await database.get_account(acc_id)
+    if not acc:
+        await update.message.reply_text(f"❌ ID {acc_id} olan bir hesap bulunamadı.", parse_mode=ParseMode.HTML)
+        return
+
+    await database.update_account_sender_name(acc_id, new_name)
+    await update.message.reply_text(
+        f"✅ <b>Hesap Sahibi Adı Güncellendi!</b>\n\n"
+        f"<b>Hesap:</b> <code>{html.escape(acc['email_address'])}</code>\n"
+        f"<b>Yeni İsim:</b> <b>{html.escape(new_name)}</b>\n\n"
+        f"<i>Asistan artık bu hesap için yanıt verirken bu ismi kullanacaktır.</i>",
+        parse_mode=ParseMode.HTML
+    )
+
+@admin_only
 async def cmd_durum(update: Update, context: ContextTypes.DEFAULT_TYPE):
     stats = await database.get_stats()
     cpu_percent = psutil.cpu_percent(interval=0.3)
@@ -374,6 +1089,7 @@ async def cmd_durum(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📊 <b>Sistem ve Asistan Durumu</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "🤖 <b>Bot Durumu:</b> 🟢 Aktif ve Çalışıyor\n"
+        f"🧠 <b>Yapay Zekâ:</b> {PROVIDERS.get(ai_service.provider, {}).get('badge', '🤖')} {PROVIDERS.get(ai_service.provider, {}).get('name', ai_service.provider)} (<code>{ai_service.model}</code>)\n"
         f"📱 <b>Vitrin Uygulamaları:</b> {apps_count} adet yayında\n"
         f"💾 <b>Veritabanı:</b> {stats['db_size_kb']} KB (SQLite WAL Modu)\n"
         f"📧 <b>Hesaplar:</b> {stats['active_accounts']} aktif / {stats['total_accounts']} toplam\n"
@@ -398,7 +1114,11 @@ async def start_hesap_ekle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Lütfen eklemek istediğiniz e-posta adresini giriniz:\n"
         "<i>(İşlemi iptal etmek için istediğiniz zaman /iptal yazabilirsiniz)</i>"
     )
-    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.message.reply_text(msg, parse_mode=ParseMode.HTML)
+    else:
+        await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
     return STATE_EMAIL
 
 @admin_only
@@ -409,7 +1129,29 @@ async def step_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return STATE_EMAIL
 
     context.user_data["new_acc"]["email"] = email_text
-    
+
+    msg = (
+        f"📧 E-posta: <code>{html.escape(email_text)}</code> kaydedildi.\n\n"
+        f"👤 <b>Hesap Sahibinin Adı Soyadı:</b>\n"
+        f"(Örn: <code>{html.escape(config.OWNER_FULL_NAME)}</code>)\n\n"
+        f"<i>Asistanın e-postalarda temsil edeceği isimdir.\n"
+        f"Giden yanıtlarda 'Ben [Ad Soyad]'ın kişisel yapay zekâ asistanıyım' şeklinde kullanılacaktır.</i>\n\n"
+        f"Varsayılan adı ({config.OWNER_FULL_NAME}) kullanmak için <b>varsayilan</b> veya <b>gec</b> yazabilirsiniz:"
+    )
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+    return STATE_NAME
+
+@admin_only
+async def step_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    if text.lower() in ["varsayilan", "varsayılan", "gec", "geç", "-", ""]:
+        sender_name = config.OWNER_FULL_NAME
+    else:
+        sender_name = text
+
+    context.user_data["new_acc"]["sender_name"] = sender_name
+    email_text = context.user_data["new_acc"]["email"]
+
     default_imap = "imap.gmail.com:993"
     default_smtp = "smtp.gmail.com:587"
     if "outlook" in email_text or "hotmail" in email_text:
@@ -423,7 +1165,7 @@ async def step_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["new_acc"]["default_smtp"] = default_smtp
 
     msg = (
-        f"📧 E-posta: <code>{html.escape(email_text)}</code>\n\n"
+        f"👤 Hesap Sahibi: <b>{html.escape(sender_name)}</b>\n\n"
         f"📥 <b>IMAP Sunucu ve Port</b> bilgisini giriniz.\n"
         f"Önerilen varsayılan: <code>{default_imap}</code>\n\n"
         f"Önerileni kullanmak için <b>varsayilan</b> veya <b>gec</b> yazabilirsiniz, "
@@ -523,6 +1265,7 @@ async def step_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return STATE_PASSWORD
 
+    sender_name = acc_data.get("sender_name", "")
     acc_id = await database.add_account(
         email_address=email_addr,
         imap_server=imap_server,
@@ -530,19 +1273,31 @@ async def step_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
         smtp_server=smtp_server,
         smtp_port=smtp_port,
         app_password=password,
-        check_interval_seconds=config.CHECK_INTERVAL
+        check_interval_seconds=config.CHECK_INTERVAL,
+        mode="full",
+        sender_name=sender_name
     )
 
     context.user_data.clear()
 
+    mode_keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🤖 Tam Asistan Modu", callback_data=f"set_mode:{acc_id}:full"),
+            InlineKeyboardButton("📋 Sadece Raporla ve Okundu Yap", callback_data=f"set_mode:{acc_id}:report_only")
+        ]
+    ])
+
     await update.effective_chat.send_message(
         f"✅ <b>Hesap Başarıyla Eklendi ve Doğrulandı!</b>\n\n"
-        f"• <b>ID:</b> {acc_id}\n"
         f"• <b>E-posta:</b> <code>{html.escape(email_addr)}</code>\n"
+        f"• <b>Hesap Sahibi:</b> <b>{html.escape(sender_name or config.OWNER_FULL_NAME)}</b>\n"
         f"• <b>IMAP:</b> <code>{html.escape(imap_server)}:{imap_port}</code>\n"
-        f"• <b>SMTP:</b> <code>{html.escape(smtp_server)}:{smtp_port}</code>\n"
-        f"• <b>Durum:</b> 🟢 Aktif (Taranıyor)",
-        parse_mode=ParseMode.HTML
+        f"• <b>SMTP:</b> <code>{html.escape(smtp_server)}:{smtp_port}</code>\n\n"
+        f"🎯 <b>Şimdi bu hesap için çalışma modunu seçiniz:</b>\n"
+        f"• <b>Tam Asistan:</b> Gelen maillere yanıt taslağı hazırlar, onay butonları sunar.\n"
+        f"• <b>Sadece Raporla:</b> Maili özetler, Telegram'a iletir ve sunucuda okundu yapar.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=mode_keyboard
     )
     return ConversationHandler.END
 
@@ -563,6 +1318,192 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     action, reply_id_str = data.split(":", 1)
+
+    if action == "dl_q":
+        # Format: dl_q:<queue_id>:<idx>
+        parts = reply_id_str.split(":")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            q_id = int(parts[0])
+            idx = int(parts[1])
+            item = await database.get_queue_item_by_id(q_id)
+            if item and item.get("attachments_json"):
+                try:
+                    import json as _json
+                    atts = _json.loads(item["attachments_json"])
+                    if 0 <= idx < len(atts):
+                        att = atts[idx]
+                        fpath = att.get("file_path")
+                        if fpath and os.path.exists(fpath):
+                            await query.answer("📎 Dosya gönderiliyor...")
+                            with open(fpath, "rb") as f:
+                                await context.bot.send_document(
+                                    chat_id=query.message.chat_id,
+                                    document=f,
+                                    filename=att["filename"],
+                                    caption=f"📎 <b>{html.escape(att['filename'])}</b> ({att.get('size_str', '')})",
+                                    parse_mode=ParseMode.HTML
+                                )
+                            return
+                except Exception as e_dl:
+                    logger.error(f"Download attachment error: {e_dl}")
+        await query.answer("Dosya sunucuda bulunamadı veya süresi dolmuş.", show_alert=True)
+        return
+
+    # --- HESAP YÖNETİMİ BUTONLARI ---
+    if action == "set_mode":
+        parts = reply_id_str.split(":")
+        if len(parts) == 2 and parts[0].isdigit():
+            acc_id = int(parts[0])
+            mode = parts[1]
+            await database.update_account_mode(acc_id, mode)
+            mode_label = "📋 Sadece Raporla ve Okundu Yap" if mode == "report_only" else "🤖 Tam Asistan Modu"
+            await query.answer(f"Seçildi: {mode_label}", show_alert=True)
+            acc = await database.get_account(acc_id)
+            if acc:
+                await query.edit_message_text(
+                    text=format_account_card(acc) + f"\n\n🎯 <b>Çalışma Modu Belirlendi:</b> {mode_label}\n<i>İstediğiniz zaman aşağıdaki butonlardan değiştirebilirsiniz.</i>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=get_account_keyboard(acc)
+                )
+            return
+
+    if action == "btn_mode":
+        if reply_id_str.isdigit():
+            acc_id = int(reply_id_str)
+            acc = await database.get_account(acc_id)
+            if acc:
+                current_mode = acc.get("mode", "full")
+                new_mode = "report_only" if current_mode == "full" else "full"
+                await database.update_account_mode(acc_id, new_mode)
+                acc["mode"] = new_mode
+                mode_label = "📋 Sadece Raporla ve Okundu Yap" if new_mode == "report_only" else "🤖 Tam Asistan Modu"
+                await query.answer(f"Yeni Mod: {mode_label}", show_alert=False)
+                await query.edit_message_text(
+                    text=format_account_card(acc),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=get_account_keyboard(acc)
+                )
+                await context.bot.send_message(
+                    chat_id=query.message.chat_id,
+                    text=f"⚙️ <b>Çalışma Modu Güncellendi ve Kaydedildi:</b>\n"
+                         f"<b>Hesap:</b> <code>{html.escape(acc['email_address'])}</code>\n"
+                         f"<b>Yeni Mod:</b> {mode_label}",
+                    parse_mode=ParseMode.HTML
+                )
+                return
+
+    if action == "btn_status":
+        if reply_id_str.isdigit():
+            acc_id = int(reply_id_str)
+            acc = await database.get_account(acc_id)
+            if acc:
+                new_status = 0 if acc.get("is_active", 1) else 1
+                await database.toggle_account(acc_id, new_status)
+                acc["is_active"] = new_status
+                status_label = "🟢 Aktif (Taranıyor)" if new_status else "🔴 Pasif (Durduruldu)"
+                await query.answer(status_label, show_alert=False)
+                await query.edit_message_text(
+                    text=format_account_card(acc),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=get_account_keyboard(acc)
+                )
+                await context.bot.send_message(
+                    chat_id=query.message.chat_id,
+                    text=f"⚙️ <b>Hesap Durumu Değiştirildi ve Kaydedildi:</b>\n"
+                         f"<b>Hesap:</b> <code>{html.escape(acc['email_address'])}</code>\n"
+                         f"<b>Yeni Durum:</b> {status_label}",
+                    parse_mode=ParseMode.HTML
+                )
+                return
+
+    if action == "btn_grp":
+        if reply_id_str.isdigit():
+            acc_id = int(reply_id_str)
+            acc = await database.get_account(acc_id)
+            if acc:
+                new_val = 0 if acc.get("ignore_groups", 1) == 1 else 1
+                await database.update_account_ignore_groups(acc_id, new_val)
+                acc["ignore_groups"] = new_val
+                grp_label = "🔔 Grup Mailleri Açık (İşlenecek)" if new_val == 0 else "🔕 Grup Mailleri Filtreleniyor"
+                await query.answer(grp_label, show_alert=False)
+                await query.edit_message_text(
+                    text=format_account_card(acc),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=get_account_keyboard(acc)
+                )
+                await context.bot.send_message(
+                    chat_id=query.message.chat_id,
+                    text=f"⚙️ <b>Grup Bildirim Ayarı Güncellendi ve Kaydedildi:</b>\n"
+                         f"<b>Hesap:</b> <code>{html.escape(acc['email_address'])}</code>\n"
+                         f"<b>Yeni Durum:</b> {grp_label}",
+                    parse_mode=ParseMode.HTML
+                )
+                return
+
+    if action == "btn_del":
+        if reply_id_str.isdigit():
+            acc_id = int(reply_id_str)
+            acc = await database.get_account(acc_id)
+            if acc:
+                confirm_kb = InlineKeyboardMarkup([
+                    [
+                        InlineKeyboardButton("⚠️ Evet, Hesabı Sil", callback_data=f"confirm_del:{acc_id}"),
+                        InlineKeyboardButton("❌ Vazgeç", callback_data=f"cancel_del:{acc_id}")
+                    ]
+                ])
+                await query.edit_message_text(
+                    text=f"⚠️ <b>Hesap Silme Onayı</b>\n\n<code>{html.escape(acc['email_address'])}</code> hesabını silmek istediğinize emin misiniz?",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=confirm_kb
+                )
+                return
+
+    if action == "cancel_del":
+        if reply_id_str.isdigit():
+            acc_id = int(reply_id_str)
+            acc = await database.get_account(acc_id)
+            if acc:
+                await query.answer("Silme iptal edildi.")
+                await query.edit_message_text(
+                    text=format_account_card(acc),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=get_account_keyboard(acc)
+                )
+                return
+
+    if action == "btn_name":
+        if reply_id_str.isdigit():
+            acc_id = int(reply_id_str)
+            acc = await database.get_account(acc_id)
+            if acc:
+                current_name = (acc.get("sender_name") or "").strip() or config.OWNER_FULL_NAME
+                context.user_data["editing_sender_name_account_id"] = acc_id
+                await query.answer("İsim değiştirme modu aktif", show_alert=False)
+                await context.bot.send_message(
+                    chat_id=query.message.chat_id,
+                    text=f"✏️ <b>Hesap Sahibi / Gönderici Adı Güncelleme</b>\n\n"
+                         f"<b>Hesap:</b> <code>{html.escape(acc['email_address'])}</code>\n"
+                         f"<b>Mevcut İsim:</b> <b>{html.escape(current_name)}</b>\n\n"
+                         f"Lütfen bu hesap için kullanılacak yeni ad ve soyadı yazıp gönderiniz:\n"
+                         f"<i>(Örn: <code>Ömer Göktaş</code> - Vazgeçmek için /iptal yazabilirsiniz)</i>",
+                    parse_mode=ParseMode.HTML
+                )
+                return
+
+    if action == "confirm_del":
+        if reply_id_str.isdigit():
+            acc_id = int(reply_id_str)
+            acc = await database.get_account(acc_id)
+            email_addr = acc["email_address"] if acc else f"ID {acc_id}"
+            await database.delete_account(acc_id)
+            await query.answer("Hesap silindi.", show_alert=True)
+            await query.edit_message_text(
+                text=f"🗑️ <code>{html.escape(email_addr)}</code> hesabı ve bağlantılı verileri başarıyla silindi.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None
+            )
+            return
+
     if not reply_id_str.isdigit():
         await query.answer("Geçersiz ID.")
         return
@@ -672,7 +1613,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             pending["sender"],
             pending["subject"],
             pending["incoming_snippet"] or "",
-            pending["draft_reply"] or ""
+            pending["draft_reply"] or "",
+            pending.get("sender_name")
         )
 
         await database.update_pending_draft(reply_id, new_draft)
@@ -806,6 +1748,134 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 # Message handler for custom manual reply or drafting instructions
 @admin_only
 async def handle_user_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Check natural button clicks from the persistent bottom keyboard
+    raw_text = (update.message.text or "").strip().lower()
+    if raw_text in ["⚙️ ayarlar", "ayarlar", "ayar"]:
+        await cmd_ayarlar(update, context)
+        return
+    elif raw_text in ["📊 durum", "durum"]:
+        await cmd_durum(update, context)
+        return
+    elif raw_text in ["📬 hesaplar", "hesaplar"]:
+        await cmd_hesaplar(update, context)
+        return
+    elif raw_text in ["📥 bekleyenler", "bekleyenler"]:
+        await cmd_bekleyenler(update, context)
+        return
+    elif raw_text in ["⚡ kontrol et", "kontrol et", "kontrol"]:
+        await cmd_kontrol_et(update, context)
+        return
+    elif raw_text in ["ℹ️ yardım", "yardım", "yardim"]:
+        await cmd_start(update, context)
+        return
+
+    # 0.5 PRIORITY: Entering / Updating AI API Key
+    prov = context.user_data.get("awaiting_api_key_provider")
+    if prov:
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+
+        key_input = (update.message.text or "").strip()
+        if key_input.lower() in ["/iptal", "iptal"]:
+            context.user_data.pop("awaiting_api_key_provider", None)
+            context.user_data.pop("is_in_wizard", None)
+            await update.message.reply_text("❌ API anahtarı girişi iptal edildi.")
+            return
+
+        p_info = PROVIDERS.get(prov, {})
+        p_name = p_info.get("name", prov)
+
+        wait_msg = await update.message.reply_text(
+            f"⏳ <b>{p_name}</b> API anahtarı test ediliyor ve modeller sorgulanıyor...",
+            parse_mode=ParseMode.HTML
+        )
+
+        ok, msg, models = await asyncio.to_thread(test_provider_credentials, prov, key_input)
+        if not ok:
+            try:
+                await wait_msg.delete()
+            except Exception:
+                pass
+            await update.message.reply_text(
+                f"❌ <b>API Anahtarı Doğrulanamadı!</b>\n\n"
+                f"<b>Hata:</b> <i>{html.escape(msg)}</i>\n\n"
+                "Lütfen anahtarınızı kontrol edip tekrar gönderin ya da /iptal yazın.",
+                parse_mode=ParseMode.HTML
+            )
+            return
+
+        # Key is valid! Save in SQLite settings table
+        await database.set_setting(f"{prov}_api_key", key_input)
+        await database.set_setting("ai_provider", prov)
+
+        chosen_model = models[0] if models else p_info.get("default_model", "gemini-2.5-flash")
+        await database.set_setting("ai_model", chosen_model)
+
+        # Reload live AI service
+        ai_service.reload()
+
+        is_wiz = context.user_data.pop("is_in_wizard", False)
+        context.user_data.pop("awaiting_api_key_provider", None)
+
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+
+        kb = []
+        row = []
+        for m in models[:8]:
+            cb = f"{'wizard:set_model' if is_wiz else 'settings:set_model'}:{m}"
+            row.append(InlineKeyboardButton(m, callback_data=cb))
+            if len(row) == 2:
+                kb.append(row)
+                row = []
+        if row:
+            kb.append(row)
+
+        if not is_wiz:
+            kb.append([InlineKeyboardButton("⚙️ Ayarlara Dön", callback_data="settings:main")])
+
+        await update.message.reply_text(
+            f"✅ <b>API Anahtarı Başarıyla Doğrulandı ve Kaydedildi!</b>\n\n"
+            f"<b>Sağlayıcı:</b> {p_name}\n"
+            f"<b>Anahtar:</b> <code>{mask_key(key_input)}</code>\n\n"
+            f"Varsayılan olarak <code>{chosen_model}</code> modeli seçildi.\n"
+            f"Farklı bir model seçmek isterseniz aşağıdan dokunabilirsiniz:",
+            reply_markup=InlineKeyboardMarkup(kb),
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    # 0. PRIORITY: Editing account sender/owner name
+    edit_name_acc_id = context.user_data.get("editing_sender_name_account_id")
+    if edit_name_acc_id:
+        text = update.message.text.strip()
+        if text.lower() in ["/iptal", "iptal"]:
+            context.user_data.pop("editing_sender_name_account_id", None)
+            await update.message.reply_text("❌ İsim değiştirme işlemi iptal edildi.")
+            return
+
+        acc = await database.get_account(edit_name_acc_id)
+        if not acc:
+            context.user_data.pop("editing_sender_name_account_id", None)
+            await update.message.reply_text("⚠️ Hesap bulunamadı.")
+            return
+
+        new_name = text
+        await database.update_account_sender_name(edit_name_acc_id, new_name)
+        context.user_data.pop("editing_sender_name_account_id", None)
+        await update.message.reply_text(
+            f"✅ <b>Hesap Sahibi / Gönderici Adı Güncellendi!</b>\n\n"
+            f"<b>Hesap:</b> <code>{html.escape(acc['email_address'])}</code>\n"
+            f"<b>Yeni İsim:</b> <b>{html.escape(new_name)}</b>\n\n"
+            f"<i>Asistan artık bu hesap için hazırlayacağı e-posta yanıtlarında ve imzalarda bu ismi kullanacaktır.</i>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
     # 1. PRIORITY: Custom manual reply ("Kendim Yaz" mode)
     custom_id = context.user_data.get("custom_reply_id")
     if custom_id:
@@ -955,6 +2025,15 @@ async def handle_user_text_input(update: Update, context: ContextTypes.DEFAULT_T
             )
         return
 
+    # Command: Bulk clear all pending
+    elif lower_text in {
+        "bekleyenleri sıfırla", "bekleyenleri sifirla", "bekleyenleri temizle",
+        "bekleyenleri kapat", "tümünü okundu yap", "hepsini okundu yap",
+        "tüm bekleyenleri sıfırla", "hepsini sıfırla"
+    }:
+        await execute_clear_all_pending(update.effective_message, context)
+        return
+
     # Command: Mark seen
     elif lower_text in {"okundu yap", "okundu", "okundu işaretle", "göz ardı et"}:
         pending = await database.get_latest_pending_reply()
@@ -1003,7 +2082,8 @@ async def handle_user_text_input(update: Update, context: ContextTypes.DEFAULT_T
             pending["sender"],
             pending["subject"],
             pending["incoming_snippet"] or "",
-            pending["draft_reply"] or ""
+            pending["draft_reply"] or "",
+            pending.get("sender_name")
         )
         await database.update_pending_draft(reply_id, new_draft)
         try:
@@ -1058,7 +2138,8 @@ async def handle_edit_instruction(update: Update, context: ContextTypes.DEFAULT_
         pending["subject"],
         pending["incoming_snippet"] or "",
         pending["draft_reply"] or "",
-        instruction
+        instruction,
+        pending.get("sender_name")
     )
 
     await database.update_pending_draft(editing_id, refined_draft)
@@ -1159,7 +2240,9 @@ async def _fetch_phase(bot, acc: dict) -> None:
                 await database.mark_message_processed(acc["id"], msg_id)
                 safe_uids.append(m["uid"])
                 continue
-            await database.enqueue_incoming(acc["id"], msg_id, m["sender"], m["subject"], m["body"])
+            import json as _json
+            att_json = _json.dumps(m.get("attachments") or [], ensure_ascii=False)
+            await database.enqueue_incoming(acc["id"], msg_id, m["sender"], m["subject"], m["body"], attachments_json=att_json)
             await database.mark_message_processed(acc["id"], msg_id)
             safe_uids.append(m["uid"])  # persisted -> safe to mark seen
         except Exception as e:
@@ -1173,29 +2256,79 @@ async def _process_queue_item(bot, item: dict, ai_service) -> bool:
     acc = _account_from_pending(item)
     sender, subject, body = item["sender"] or "", item["subject"] or "(Konusuz)", item["body"] or ""
 
+    import json as _json
+    attachments = []
+    try:
+        if item.get("attachments_json"):
+            attachments = _json.loads(item["attachments_json"])
+    except Exception:
+        pass
+
+    is_report_only = (acc.get("mode") == "report_only")
+
     # Already analyzed in a previous (interrupted) run -> just re-notify
     if item.get("pending_id"):
         pending = await database.get_pending_reply(item["pending_id"])
         if pending:
+            att_html = ""
+            if attachments:
+                att_lines = [f"• <code>{html.escape(a['filename'])}</code> ({a.get('size_str', '')})" for a in attachments]
+                att_html = "\n\n📎 <b>Ek Dosyalar:</b>\n" + "\n".join(att_lines)
+
             await safe_send_message(
                 bot,
                 f"📩 <b>Yeni E-posta!</b> (Hesap: <code>{html.escape(acc['email_address'])}</code>)\n"
                 f"<b>Kimden:</b> {html.escape(sender)}\n<b>Konu:</b> {html.escape(subject)}\n\n"
-                f"📌 <b>Özet:</b>\n{html.escape(pending.get('gemini_summary') or '')}\n\n"
+                f"📌 <b>Özet:</b>\n{html.escape(pending.get('gemini_summary') or '')}{att_html}\n\n"
                 f"✍️ <b>Önerilen Yanıt:</b>\n{html.escape(safe_html_truncate(pending.get('draft_reply') or '', 2500))}",
-                reply_markup=get_approval_keyboard(pending["id"]),
+                reply_markup=get_approval_keyboard(pending["id"], attachments=attachments, queue_id=item["id"]),
             )
             return True
 
+    # --- SADECE RAPORLA VE OKUNDU YAP MODU ---
+    if is_report_only:
+        ai_res = await asyncio.wait_for(
+            asyncio.to_thread(ai_service.analyze_email, sender, subject, body, attachments=attachments, report_only=True, owner_name=acc.get("sender_name")),
+            timeout=60
+        )
+        summary = ai_res.get("summary", "") or f"{subject} ({sender})"
+
+        att_html = ""
+        kb = None
+        if attachments:
+            att_lines = [f"• <code>{html.escape(a['filename'])}</code> ({a.get('size_str', '')})" for a in attachments]
+            att_html = "\n\n📎 <b>Ek Dosyalar:</b>\n" + "\n".join(att_lines)
+            buttons = []
+            for idx, a in enumerate(attachments[:3]):
+                if a.get("file_path") and os.path.exists(a["file_path"]):
+                    btn_name = a.get("filename") or "Ek Dosya"
+                    if len(btn_name) > 24:
+                        btn_name = btn_name[:21] + "..."
+                    buttons.append([InlineKeyboardButton(f"📎 {btn_name} İndir", callback_data=f"dl_q:{item['id']}:{idx}")])
+            if buttons:
+                kb = InlineKeyboardMarkup(buttons)
+
+        await safe_send_message(
+            bot,
+            f"📋 <b>[Rapor - Okundu]</b> (Hesap: <code>{html.escape(acc['email_address'])}</code>)\n"
+            f"<b>Kimden:</b> {html.escape(sender)}\n<b>Konu:</b> {html.escape(subject)}\n\n"
+            f"📌 <b>Özet:</b>\n{html.escape(summary)}{att_html}",
+            reply_markup=kb
+        )
+        return True
+
+    # --- TAM ASİSTAN MODU ---
     force_fallback = (item.get("attempts") or 0) >= MAX_PROCESS_ATTEMPTS - 1
     if force_fallback:
-        from ai_service import FALLBACK_REPLY_TEMPLATE
-        ai_res = {"summary": f"{subject} konulu e-posta ({sender}).", "reply_body": FALLBACK_REPLY_TEMPLATE,
+        from ai_service import fallback_reply
+        fallback_text = fallback_reply(acc.get("sender_name"))
+        ai_res = {"summary": f"{subject} konulu e-posta ({sender}).", "reply_body": fallback_text,
                   "auto_send": False, "requested_app": None,
-                  "error_note": f"⚠️ Gemini {MAX_PROCESS_ATTEMPTS} denemede yanıt üretemedi; standart şablon kullanıldı. Son hata: {item.get('last_error') or '-'}"}
+                  "error_note": f"⚠️ Yapay zekâ {MAX_PROCESS_ATTEMPTS} denemede yanıt üretemedi; standart şablon kullanıldı. Son hata: {item.get('last_error') or '-'}"}
     else:
         ai_res = await asyncio.wait_for(
-            asyncio.to_thread(ai_service.analyze_email, sender, subject, body), timeout=120
+            asyncio.to_thread(ai_service.analyze_email, sender, subject, body, attachments=attachments, report_only=False, owner_name=acc.get("sender_name")),
+            timeout=120
         )
 
     summary = ai_res.get("summary", "") or f"{subject} ({sender})"
@@ -1228,14 +2361,19 @@ async def _process_queue_item(bot, item: dict, ai_service) -> bool:
         logger.error(f"Auto-send failed: {err_str}. Falling back to manual approval.")
         error_note = f"⚠️ Otomatik gönderim başarısız: {err_str[:150]}. Lütfen manuel onaylayın."
 
+    att_html = ""
+    if attachments:
+        att_lines = [f"• <code>{html.escape(a['filename'])}</code> ({a.get('size_str', '')})" for a in attachments]
+        att_html = "\n\n📎 <b>Ek Dosyalar:</b>\n" + "\n".join(att_lines)
+
     note_html = f"\n\n<i>{html.escape(error_note)}</i>" if error_note else ""
     await safe_send_message(
         bot,
         f"📩 <b>Yeni E-posta!</b> (Hesap: <code>{html.escape(acc['email_address'])}</code>)\n"
         f"<b>Kimden:</b> {html.escape(sender)}\n<b>Konu:</b> {html.escape(subject)}\n\n"
-        f"📌 <b>Özet:</b>\n{html.escape(summary)}\n\n"
+        f"📌 <b>Özet:</b>\n{html.escape(summary)}{att_html}\n\n"
         f"✍️ <b>Önerilen Yanıt:</b>\n{html.escape(safe_html_truncate(reply_body, 2500))}{note_html}",
-        reply_markup=get_approval_keyboard(pending_id),
+        reply_markup=get_approval_keyboard(pending_id, attachments=attachments, queue_id=item["id"]),
     )
     return True
 
@@ -1288,10 +2426,11 @@ async def check_emails_cycle(bot) -> int:
 
 @admin_only
 async def cmd_kontrol_et(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg_target = update.effective_message or (update.callback_query.message if update.callback_query else None)
     if _CYCLE_LOCK.locked():
-        await update.message.reply_text("⏳ Şu anda otomatik tarama zaten çalışıyor, sonuçlar birazdan gelecek.")
+        await msg_target.reply_text("⏳ Şu anda otomatik tarama zaten çalışıyor, sonuçlar birazdan gelecek.")
         return
-    await update.message.reply_text("🔍 <i>E-posta hesapları taranıyor, lütfen bekleyiniz...</i>", parse_mode=ParseMode.HTML)
+    await msg_target.reply_text("🔍 <i>E-posta hesapları taranıyor, lütfen bekleyiniz...</i>", parse_mode=ParseMode.HTML)
     count = await check_emails_cycle(context.bot)
     if count == 0:
         await update.message.reply_text("✅ Tarama tamamlandı. Yeni okunmamış e-posta bulunamadı.")
@@ -1361,16 +2500,107 @@ async def cmd_geri_al(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=get_approval_keyboard(reply_id)
     )
 
+async def execute_clear_all_pending(msg_target, context: ContextTypes.DEFAULT_TYPE):
+    cleared_ids = await database.clear_all_pending_replies()
+    if not cleared_ids:
+        await msg_target.reply_text("📭 Sıfırlanacak bekleyen e-posta taslağı bulunmuyor.")
+        return
+    context.bot_data["last_cleared_pending_ids"] = cleared_ids
+    count = len(cleared_ids)
+    undo_kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"↩️ Yanlışlıkla Bastıysan Geri Al ({count} Adet)", callback_data="bulk_pending:undo")
+    ]])
+    await msg_target.reply_text(
+        f"🧹 <b>Bekleyen Tüm Taslaklar Sıfırlandı!</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"Toplam <b>{count}</b> adet bekleyen e-posta taslağı <b>yanıt verilmeyecek (okundu)</b> olarak işaretlendi ve bekleyenler listesi temizlendi.\n\n"
+        f"<i>(Karşı tarafa hiçbir e-posta yanıtı gönderilmedi.)</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=undo_kb
+    )
+
+@admin_only
+async def cmd_bekleyenleri_sifirla(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg_target = update.effective_message or (update.callback_query.message if update.callback_query else None)
+    await execute_clear_all_pending(msg_target, context)
+
+@admin_only
+async def handle_bulk_pending_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data or ""
+
+    if data == "bulk_pending:clear_all":
+        cleared_ids = await database.clear_all_pending_replies()
+        if not cleared_ids:
+            await query.answer("📭 Bekleyen taslak zaten yok.", show_alert=True)
+            return
+        context.bot_data["last_cleared_pending_ids"] = cleared_ids
+        count = len(cleared_ids)
+        await query.answer(f"🧹 {count} bekleyen taslak sıfırlandı!", show_alert=False)
+        undo_kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton(f"↩️ Yanlışlıkla Bastıysan Geri Al ({count} Adet)", callback_data="bulk_pending:undo")
+        ]])
+        await query.message.reply_text(
+            f"🧹 <b>Bekleyen Tüm Taslaklar Sıfırlandı!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Toplam <b>{count}</b> adet bekleyen e-posta taslağı <b>yanıt verilmeyecek (okundu)</b> olarak işaretlendi ve bekleyenler listesi temizlendi.\n\n"
+            f"<i>(Karşı tarafa hiçbir e-posta yanıtı gönderilmedi.)</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=undo_kb
+        )
+
+    elif data == "bulk_pending:undo":
+        ids = context.bot_data.pop("last_cleared_pending_ids", None)
+        if not ids:
+            await query.answer("ℹ️ Geri alınacak bir sıfırlama işlemi bulunamadı.", show_alert=True)
+            return
+        restored = await database.restore_pending_replies(ids)
+        await query.answer(f"↩️ {restored} taslak geri yüklendi!", show_alert=False)
+        try:
+            await query.edit_message_text(
+                f"↩️ <b>Sıfırlama İşlemi Geri Alındı!</b>\n\n"
+                f"Toplam <b>{restored}</b> adet e-posta taslağı tekrar bekleyenler kuyruğuna geri yüklendi.\n"
+                f"Görmek için /bekleyenler yazabilirsiniz.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None
+            )
+        except Exception:
+            await query.message.reply_text(
+                f"↩️ <b>Sıfırlama İşlemi Geri Alındı!</b> ({restored} taslak geri yüklendi.)",
+                parse_mode=ParseMode.HTML
+            )
+
+    elif data == "bulk_pending:list":
+        await query.answer()
+        await cmd_bekleyenler(update, context)
+
 @admin_only
 async def cmd_bekleyenler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg_target = update.effective_message or (update.callback_query.message if update.callback_query else None)
+    total_pending = await database.get_pending_count()
     items = await database.get_pending_list(limit=10)
-    if not items:
-        await update.message.reply_text("📭 Onay bekleyen e-posta taslağı yok.")
+    if not items or total_pending == 0:
+        await msg_target.reply_text("📭 Onay bekleyen e-posta taslağı yok.")
         return
-    await update.message.reply_text(
-        f"📋 <b>Onay bekleyen {len(items)} taslak</b> (en yeniden eskiye). Her birinin altındaki butonlarla işlem yapabilirsiniz.",
-        parse_mode=ParseMode.HTML,
-    )
+
+    clear_btn_kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"🧹 Tüm Bekleyenleri Sıfırla / Yanıtlama ({total_pending} Adet)", callback_data="bulk_pending:clear_all")
+    ]])
+
+    if total_pending > len(items):
+        header_txt = (
+            f"📋 <b>Onay bekleyen toplam {total_pending} taslak bulunuyor</b> "
+            f"(en yeni {len(items)} tanesi aşağıda gösteriliyor).\n"
+            f"Her birinin altındaki butonlarla işlem yapabilir veya tümünü tek tuşla sıfırlayabilirsiniz:"
+        )
+    else:
+        header_txt = (
+            f"📋 <b>Onay bekleyen {total_pending} taslak</b> (en yeniden eskiye).\n"
+            f"Her birinin altındaki butonlarla işlem yapabilir veya tümünü tek tuşla sıfırlayabilirsiniz:"
+        )
+
+    await msg_target.reply_text(header_txt, parse_mode=ParseMode.HTML, reply_markup=clear_btn_kb)
+
     for p in items:
         text = (
             f"🆔 <b>ID {p['id']}</b> | 🗓️ {html.escape(str(p.get('created_at') or ''))}\n"
@@ -1380,18 +2610,27 @@ async def cmd_bekleyenler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✍️ <b>Önerilen Yanıt:</b>\n{html.escape(safe_html_truncate(p.get('draft_reply') or '', 2500))}"
         )
         try:
-            await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=get_approval_keyboard(p["id"]))
+            await msg_target.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=get_approval_keyboard(p["id"]))
         except BadRequest:
-            await update.message.reply_text(_strip_html(text)[:4000], reply_markup=get_approval_keyboard(p["id"]))
+            await msg_target.reply_text(_strip_html(text)[:4000], reply_markup=get_approval_keyboard(p["id"]))
+
+    if len(items) >= 2:
+        await msg_target.reply_text(
+            f"🧹 <b>Toplu İşlem:</b> Bekleyen tüm <b>{total_pending}</b> e-postaya yanıt vermeyecekseniz "
+            f"yukarı çıkmadan buradan tek tuşla sıfırlayabilirsiniz:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=clear_btn_kb
+        )
 
 @admin_only
 async def cmd_iptal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     had = False
     for k in ("custom_reply_id", "custom_chat_id", "custom_message_id",
-              "editing_reply_id", "editing_chat_id", "editing_message_id"):
+              "editing_reply_id", "editing_chat_id", "editing_message_id",
+              "editing_sender_name_account_id"):
         if context.user_data.pop(k, None) is not None:
             had = True
-    await update.message.reply_text("❌ Aktif yazma/düzenleme modu iptal edildi." if had else "ℹ️ İptal edilecek aktif bir işlem yok.")
+    await update.message.reply_text("❌ Aktif işlem / düzenleme modu iptal edildi." if had else "ℹ️ İptal edilecek aktif bir işlem yok.")
 
 @admin_only
 async def cmd_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1414,9 +2653,10 @@ async def cmd_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ===================== GROUP ASSISTANT COMMANDS =====================
 @admin_only
 async def cmd_gruplar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg_target = update.effective_message or (update.callback_query.message if update.callback_query else None)
     groups = await group_assistant.get_groups()
     if not groups:
-        await update.message.reply_text(
+        await msg_target.reply_text(
             "📭 Henüz kayıtlı grup yok. Gruplardan e-posta geldikçe burada otomatik olarak listelenecek.")
         return
     interval = await group_assistant.get_setting("digest_interval_hours")
@@ -1441,8 +2681,9 @@ async def cmd_ozet(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @admin_only
 async def cmd_kelimeler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg_target = update.effective_message or (update.callback_query.message if update.callback_query else None)
     kws = await group_assistant.get_keywords()
-    await update.message.reply_text(
+    await msg_target.reply_text(
         "🔔 <b>Takip edilen anahtar kelimeler</b>\n"
         + ("\n".join(f"• {html.escape(k)}" for k in kws) or "(yok)")
         + "\n\nBu kelimeler herhangi bir grupta geçerse (sessizdeki gruplar dahil) anında haber verilir.\n"
@@ -1476,9 +2717,10 @@ async def handle_group_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 def setup_bot_handlers(application: Application):
     conv_handler = ConversationHandler(
-        entry_points=[CommandHandler("hesap_ekle", start_hesap_ekle)],
+        entry_points=[CommandHandler("hesap_ekle", start_hesap_ekle), CallbackQueryHandler(start_hesap_ekle, pattern=r"^settings:acc_add$")],
         states={
             STATE_EMAIL: [MessageHandler(filters.TEXT & ~filters.COMMAND, step_email)],
+            STATE_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, step_name)],
             STATE_IMAP: [MessageHandler(filters.TEXT & ~filters.COMMAND, step_imap)],
             STATE_SMTP: [MessageHandler(filters.TEXT & ~filters.COMMAND, step_smtp)],
             STATE_PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, step_password)],
@@ -1489,12 +2731,18 @@ def setup_bot_handlers(application: Application):
     application.add_handler(conv_handler)
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("yardim", cmd_start))
+    application.add_handler(CommandHandler(["kurulum", "setup"], cmd_kurulum))
+    application.add_handler(CommandHandler(["ayarlar", "settings"], cmd_ayarlar))
+    application.add_handler(CallbackQueryHandler(handle_wizard_callback, pattern=r"^wizard:"))
+    application.add_handler(CallbackQueryHandler(handle_settings_callback, pattern=r"^settings:"))
     application.add_handler(CommandHandler(["hakkinda", "about"], cmd_hakkinda))
     application.add_handler(CommandHandler("vitrin", cmd_vitrin))
     application.add_handler(CommandHandler("hesaplar", cmd_hesaplar))
     application.add_handler(CommandHandler("durum", cmd_durum))
     application.add_handler(CommandHandler("kontrol_et", cmd_kontrol_et))
     application.add_handler(CommandHandler("bekleyenler", cmd_bekleyenler))
+    application.add_handler(CommandHandler("bekleyenleri_sifirla", cmd_bekleyenleri_sifirla))
+    application.add_handler(CallbackQueryHandler(handle_bulk_pending_callback, pattern=r"^bulk_pending:"))
     application.add_handler(CommandHandler("iptal", cmd_iptal))
     application.add_handler(CommandHandler("gruplar", cmd_gruplar))
     application.add_handler(CommandHandler("ozet", cmd_ozet))
@@ -1508,6 +2756,12 @@ def setup_bot_handlers(application: Application):
     application.add_handler(CommandHandler("hesap_sil", cmd_hesap_sil))
     application.add_handler(MessageHandler(filters.Regex(r"^/hesap_sil_\d+"), cmd_hesap_sil))
     application.add_handler(MessageHandler(filters.Regex(r"^/durum_degis_\d+"), cmd_durum_degis))
+    application.add_handler(CommandHandler("mod_degis", cmd_mod_degis))
+    application.add_handler(MessageHandler(filters.Regex(r"^/mod_degis_\d+"), cmd_mod_degis))
+    application.add_handler(CommandHandler("grup_degis", cmd_grup_degis))
+    application.add_handler(MessageHandler(filters.Regex(r"^/grup_degis_\d+"), cmd_grup_degis))
+    application.add_handler(CommandHandler("isim_degistir", cmd_isim_degistir))
+    application.add_handler(MessageHandler(filters.Regex(r"^/isim_degistir_\d+"), cmd_isim_degistir))
     application.add_handler(CallbackQueryHandler(handle_callback_query))
     application.add_error_handler(global_error_handler)
     
